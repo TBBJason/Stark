@@ -1,1 +1,57 @@
 @import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #08080A;
+    color: #F3F1EC;
+    overflow-x: hidden;
+  }
+
+  .font-serif-display {
+    font-family: 'Instrument Serif', Georgia, serif;
+  }
+
+  .font-mono-code {
+    font-family: 'JetBrains Mono', monospace;
+  }
+}
+
+/* Subtle chromatic prism refraction on key accents */
+.prism-glow {
+  background:
+    radial-gradient(circle at 50% 28%, rgba(255, 255, 255, 0.05), transparent 42%),
+    radial-gradient(circle at 38% 32%, rgba(56, 189, 248, 0.09), transparent 45%),
+    radial-gradient(circle at 62% 32%, rgba(244, 63, 94, 0.09), transparent 45%),
+    radial-gradient(circle at 50% 75%, rgba(245, 158, 11, 0.06), transparent 50%);
+}
+
+/* Delicate RGB edge shift on card hover */
+.prism-card {
+  transition: transform 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.prism-card:hover {
+  border-color: rgba(243, 241, 236, 0.28);
+  box-shadow:
+    -3px 0 18px -6px rgba(56, 189, 248, 0.25),
+    3px 0 18px -6px rgba(244, 63, 94, 0.25),
+    0 16px 36px -16px rgba(0, 0, 0, 0.85);
+}
+
+@keyframes slowOrbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-orbit {
+  animation: slowOrbit 48s linear infinite;
+}
+
+.animate-orbit-reverse {
+  animation: slowOrbit 64s linear infinite reverse;
+}

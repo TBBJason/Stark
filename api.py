@@ -91,7 +91,7 @@ if __name__ == "__main__":
     )
 
     total_processed = 0
-    for i in range(2015, 2022):
+    for i in range(1990, 2015):
         for response in fetch_movie_pages(
             year=i,
             max_pages=10,
