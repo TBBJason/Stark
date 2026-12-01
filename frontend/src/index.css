@@ -15,6 +15,17 @@
   .font-mono-code {
     font-family: 'JetBrains Mono', monospace;
   }
+
+  .font-fairytale-display {
+    font-family: 'Cormorant SC', 'Cormorant Garamond', Georgia, serif;
+    letter-spacing: 0.22em;
+  }
+
+  .font-fairytale-body {
+    font-family: 'Cormorant Garamond', Georgia, serif;
+    font-style: italic;
+    letter-spacing: 0.01em;
+  }
 }
 
 /* Subtle chromatic prism refraction on key accents */
@@ -54,4 +65,15 @@
 
 .animate-orbit-reverse {
   animation: slowOrbit 64s linear infinite reverse;
+}
+
+/* Soft luminous glow on hero text for a storybook feel */
+.fairytale-title {
+  text-shadow:
+    0 0 24px rgba(243, 241, 236, 0.18),
+    0 0 48px rgba(56, 189, 248, 0.08);
+}
+
+.fairytale-tagline {
+  text-shadow: 0 0 18px rgba(243, 241, 236, 0.12);
 }

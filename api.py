@@ -1,39 +1,45 @@
-import tmdbsimple as tmdb
+"""
+TMDB ingestion and one-time poster backfill CLI script.
+
+Usage:
+    # Populate `poster_path` for existing movies in Neon where poster_path IS NULL:
+    python api.py --backfill-posters
+
+    # Run standard year-by-year TMDB discovery ingestion:
+    python api.py
+"""
+
+import argparse
 import os
-from dotenv import load_dotenv
-from typing import Any
-from pprint import pprint
-from normalize_data import normalize_movies
+import time
 from collections.abc import Iterator
+from typing import Any
+
+import requests
+import tmdbsimple as tmdb
+from dotenv import load_dotenv
+from sqlalchemy import func, select
+
 from app.database import SessionLocal
+from app.models import Movie
+from app.repositories.genres import replace_movie_genres, upsert_genres
 from app.repositories.movies import upsert_movies
-from normalize_data import (
-    normalize_genres,
-    normalize_movies,
-)
-from app.repositories.genres import (
-    replace_movie_genres,
-    upsert_genres,
-)
+from normalize_data import normalize_genres, normalize_movies
 
 load_dotenv()
 
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+if not TMDB_API_KEY:
+    raise ValueError("TMDB_API_KEY not found in environment variables.")
+
 tmdb.API_KEY = TMDB_API_KEY
 tmdb.REQUESTS_TIMEOUT = (3.05, 20)
 
 
-
-import requests
-
-def fetch_movie_page(year:int, page:int = 1,) -> dict[str, Any]:
-
-
-# tmdb.REQUESTS_SESSION = requests.Session()
-
+def fetch_movie_page(year: int, page: int = 1) -> dict[str, Any]:
+    """Fetch a single page of popular English-language movies for a release year."""
     discover = tmdb.Discover()
-
-    response = discover.movie(
+    return discover.movie(
         primary_release_date_gte=f"{year}-01-01",
         primary_release_date_lte=f"{year}-12-31",
         sort_by="popularity.desc",
@@ -43,40 +49,148 @@ def fetch_movie_page(year:int, page:int = 1,) -> dict[str, Any]:
         with_original_language="en",
         page=page,
     )
-    return response
 
 
-def fetch_movie_pages(year: int,max_pages: int | None = None,) -> Iterator[dict[str, Any]]:
+def fetch_movie_pages(
+    year: int,
+    max_pages: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield paginated TMDB Discover responses for a given year."""
     page = 1
-
     while True:
-        response = fetch_movie_page(
-            year=year,
-            page=page,
-        )
-
+        response = fetch_movie_page(year=year, page=page)
         yield response
 
         total_pages = int(response["total_pages"])
-
         if page >= total_pages:
             break
-
         if max_pages is not None and page >= max_pages:
             break
-
         page += 1
 
-def fetch_movie_genres() -> list[dict[str,Any]]:
-    response = tmdb.Genres().movie_list(
-        language="en-US",
-    )
 
-
+def fetch_movie_genres() -> list[dict[str, Any]]:
+    """Fetch TMDB's canonical movie genre list."""
+    response = tmdb.Genres().movie_list(language="en-US")
     return response.get("genres", [])
 
 
-if __name__ == "__main__":
+def backfill_movie_posters(
+    batch_size: int = 50,
+    delay_seconds: float = 0.28,
+) -> None:
+    """
+    One-time idempotent backfill populating `movies.poster_path` from TMDB.
+
+    Queries all existing movies where `poster_path IS NULL`, fetches
+    `/movie/{tmdb_id}`, and commits updates in batches of `batch_size` so
+    progress is preserved across runs.
+    """
+    with SessionLocal() as session:
+        targets = session.execute(
+            select(Movie.id, Movie.tmdb_id, Movie.title)
+            .where(Movie.poster_path.is_(None))
+            .order_by(Movie.id.asc())
+        ).all()
+
+    total_targets = len(targets)
+    if total_targets == 0:
+        print("All movies already have a poster_path populated.")
+        return
+
+    print(
+        f"Found {total_targets} movies missing poster_path. "
+        f"Starting TMDB backfill..."
+    )
+
+    updated_count = 0
+    missing_on_tmdb = 0
+    error_count = 0
+
+    for idx in range(0, total_targets, batch_size):
+        batch = targets[idx : idx + batch_size]
+
+        with SessionLocal.begin() as session:
+            for movie_id, tmdb_id, title in batch:
+                try:
+                    info = tmdb.Movies(tmdb_id).info(language="en-US")
+                    poster_path = info.get("poster_path")
+
+                    if poster_path:
+                        movie_obj = session.get(Movie, movie_id)
+                        if movie_obj:
+                            movie_obj.poster_path = poster_path
+                            updated_count += 1
+                    else:
+                        missing_on_tmdb += 1
+
+                except requests.HTTPError as exc:
+                    status_code = (
+                        exc.response.status_code
+                        if exc.response is not None
+                        else None
+                    )
+                    if status_code == 429:
+                        # Respect TMDB rate-limit back-off and retry once.
+                        retry_after = int(
+                            exc.response.headers.get("Retry-After", "5")
+                        )
+                        print(
+                            f"Rate limited by TMDB; sleeping {retry_after}s..."
+                        )
+                        time.sleep(retry_after)
+                        try:
+                            info = tmdb.Movies(tmdb_id).info(language="en-US")
+                            poster_path = info.get("poster_path")
+                            if poster_path:
+                                movie_obj = session.get(Movie, movie_id)
+                                if movie_obj:
+                                    movie_obj.poster_path = poster_path
+                                    updated_count += 1
+                        except Exception as retry_exc:
+                            error_count += 1
+                            print(
+                                f"[ERROR] Retry failed for tmdb_id={tmdb_id} "
+                                f"({title}): {retry_exc}"
+                            )
+                    else:
+                        error_count += 1
+                        print(
+                            f"[WARN] HTTP {status_code} for tmdb_id={tmdb_id} "
+                            f"({title})"
+                        )
+
+                except Exception as exc:
+                    error_count += 1
+                    print(
+                        f"[ERROR] Unexpected error for tmdb_id={tmdb_id} "
+                        f"({title}): {exc}"
+                    )
+
+                time.sleep(delay_seconds)
+
+        processed_so_far = min(idx + batch_size, total_targets)
+        print(
+            f"Progress: {processed_so_far}/{total_targets} | "
+            f"Updated: {updated_count} | "
+            f"No Poster on TMDB: {missing_on_tmdb} | "
+            f"Errors: {error_count}"
+        )
+
+    with SessionLocal() as session:
+        total_with_posters = session.scalar(
+            select(func.count(Movie.id)).where(Movie.poster_path.is_not(None))
+        )
+        total_movies = session.scalar(select(func.count(Movie.id)))
+
+    print(
+        f"\nBackfill complete. "
+        f"Movies with poster_path: {total_with_posters}/{total_movies}"
+    )
+
+
+def run_discovery_import() -> None:
+    """Bulk TMDB discovery import across years 1990-2014."""
     raw_genres = fetch_movie_genres()
     normalized_genres = normalize_genres(raw_genres)
 
@@ -86,24 +200,15 @@ if __name__ == "__main__":
             genres=normalized_genres,
         )
 
-    print(
-        f"{len(normalized_genres)} genres processed"
-    )
+    print(f"{len(normalized_genres)} genres processed")
 
     total_processed = 0
-    for i in range(1990, 2015):
-        for response in fetch_movie_pages(
-            year=i,
-            max_pages=10,
-        ):
+    for year in range(1990, 2015):
+        for response in fetch_movie_pages(year=year, max_pages=10):
             raw_movies = response.get("results", [])
             normalized_records = normalize_movies(raw_movies)
 
-            movie_rows = [
-                record["movie"]
-                for record in normalized_records
-            ]
-
+            movie_rows = [record["movie"] for record in normalized_records]
             movie_genres_by_tmdb_id = {
                 record["movie"]["tmdb_id"]: record["genre_ids"]
                 for record in normalized_records
@@ -114,26 +219,34 @@ if __name__ == "__main__":
                     session=session,
                     movies=movie_rows,
                 )
-
                 replace_movie_genres(
                     session=session,
                     movie_genres_by_tmdb_id=movie_genres_by_tmdb_id,
-                    local_movie_ids_by_tmdb_id=(
-                        local_movie_ids_by_tmdb_id
-                    ),
-                    local_genre_ids_by_tmdb_id=(
-                        local_genre_ids_by_tmdb_id
-                    ),
+                    local_movie_ids_by_tmdb_id=local_movie_ids_by_tmdb_id,
+                    local_genre_ids_by_tmdb_id=local_genre_ids_by_tmdb_id,
                 )
 
             total_processed += len(movie_rows)
-
             print(
-                f"Page {response['page']}: "
+                f"Year {year} | Page {response['page']}: "
                 f"{len(movie_rows)} movies processed"
             )
 
-    print(
-        f"\nTotal movies processed: "
-        f"{total_processed}"
+    print(f"\nTotal movies processed: {total_processed}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="STARK TMDB ingestion & backfill CLI"
     )
+    parser.add_argument(
+        "--backfill-posters",
+        action="store_true",
+        help="Populate poster_path from TMDB for movies missing artwork.",
+    )
+    args = parser.parse_args()
+
+    if args.backfill_posters:
+        backfill_movie_posters()
+    else:
+        run_discovery_import()
