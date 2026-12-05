@@ -1,4 +1,11 @@
 import { useState, useEffect, useCallback } from 'react'
+import {
+  clearGuestState,
+  leaderboard as guestLeaderboard,
+  loadGuestState,
+  recordPick,
+  saveGuestState,
+} from './guestRankings.js'
 
 const PAGE_SIZE = 24
 
@@ -84,6 +91,13 @@ export default function App() {
   // Recommendations state
   const [recommendations, setRecommendations] = useState([])
   const [recommendationsLoading, setRecommendationsLoading] = useState(false)
+
+  // Guest ranking state — unauthenticated, localStorage-backed
+  const [guestState, setGuestState] = useState(() => loadGuestState())
+  const [guestMatchup, setGuestMatchup] = useState(null)
+  const [guestMatchLoading, setGuestMatchLoading] = useState(false)
+  const [guestDelta, setGuestDelta] = useState(null) // last pick's rating deltas for the animation
+  const [migratePrompt, setMigratePrompt] = useState(false)
 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -185,6 +199,40 @@ export default function App() {
     }
   }, [])
 
+  const fetchGuestMatchup = useCallback(async () => {
+    setGuestMatchLoading(true)
+    try {
+      const res = await fetch('/api/matchup/random')
+      if (!res.ok) {
+        setGuestMatchup(null)
+        return
+      }
+      const data = await res.json()
+      if (data.movie_a && data.movie_b) {
+        setGuestMatchup({ movie_a: data.movie_a, movie_b: data.movie_b })
+      } else {
+        setGuestMatchup(null)
+      }
+    } catch {
+      setGuestMatchup(null)
+    } finally {
+      setGuestMatchLoading(false)
+    }
+  }, [])
+
+  const handleGuestPick = useCallback(
+    (winner, loser) => {
+      const { state, deltas } = recordPick(guestState, winner, loser)
+      setGuestState(state)
+      saveGuestState(state)
+      setGuestDelta(deltas)
+      // Fetch the next pair; a short visual pause keeps the animation visible.
+      fetchGuestMatchup()
+      window.setTimeout(() => setGuestDelta(null), 900)
+    },
+    [guestState, fetchGuestMatchup],
+  )
+
   const fetchRecommendations = useCallback(async () => {
     const token = localStorage.getItem('token')
     if (!token) return
@@ -254,11 +302,19 @@ export default function App() {
     setLoading(true)
     const endpoint = view === 'signup' ? '/api/auth/signup' : '/api/auth/login'
 
+    // M4: if the guest opted in, include their match log so the backend can
+    // replay it to seed `user_movies` and `glicko_matches`. The backend will
+    // consume this once the auth endpoint is built.
+    const body = { email, password }
+    if (view === 'signup' && migratePrompt && guestState.matches.length > 0) {
+      body.guest_matches = guestState.matches
+    }
+
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify(body),
       })
       const data = await res.json()
 
@@ -273,6 +329,9 @@ export default function App() {
         setPage(1)
         setDashTab('catalogue')
         setView('dashboard')
+        // Guest state is now either migrated or intentionally discarded.
+        clearGuestState()
+        setGuestState(loadGuestState())
       } else {
         setView('login')
         setError('Account created. Sign in to continue.')
@@ -452,9 +511,20 @@ export default function App() {
               <button
                 onClick={() => {
                   setError('')
-                  setView('signup')
+                  setGuestDelta(null)
+                  fetchGuestMatchup()
+                  setView('guest')
                 }}
                 className="w-full sm:w-auto px-7 py-3 rounded-full text-sm font-medium bg-[#F3F1EC] text-[#08080A] hover:bg-white transition"
+              >
+                Try it
+              </button>
+              <button
+                onClick={() => {
+                  setError('')
+                  setView('signup')
+                }}
+                className="w-full sm:w-auto px-7 py-3 rounded-full text-sm font-medium border border-white/15 bg-[#111115]/80 text-[#F3F1EC] hover:border-white/35 transition"
               >
                 Create account
               </button>
@@ -463,11 +533,168 @@ export default function App() {
                   setError('')
                   setView('login')
                 }}
-                className="w-full sm:w-auto px-7 py-3 rounded-full text-sm font-medium border border-white/15 bg-[#111115]/80 text-[#F3F1EC] hover:border-white/35 transition"
+                className="w-full sm:w-auto px-7 py-3 rounded-full text-sm font-medium text-[#B8B3AA] hover:text-[#F3F1EC] transition"
               >
                 Sign in
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Guest ranking (no auth) */}
+        {view === 'guest' && (
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 py-10 sm:py-14">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-fairytale-display fairytale-title text-3xl sm:text-4xl text-[#F3F1EC]">
+                  PICK ONE
+                </h2>
+                <p className="text-sm text-[#9A958C] mt-1">
+                  {guestState.matches.length} pick{guestState.matches.length === 1 ? '' : 's'} so far — nothing is saved to an account.
+                </p>
+              </div>
+              <button
+                onClick={() => setView('landing')}
+                className="px-3.5 py-1.5 rounded-full text-xs border border-white/15 text-[#B8B3AA] hover:text-[#F3F1EC] transition"
+              >
+                Back
+              </button>
+            </div>
+
+            {guestMatchLoading && !guestMatchup ? (
+              <div className="mt-10 rounded-2xl bg-[#111115]/90 border border-white/[0.08] p-14 text-center text-xs text-[#9A958C]">
+                Loading...
+              </div>
+            ) : guestMatchup ? (
+              <div className="mt-8 grid grid-cols-1 md:grid-cols-2 gap-6">
+                {[
+                  { movie: guestMatchup.movie_a, opponent: guestMatchup.movie_b },
+                  { movie: guestMatchup.movie_b, opponent: guestMatchup.movie_a },
+                ].map(({ movie, opponent }) => {
+                  const isWinnerFlash =
+                    guestDelta?.winner.movieId === movie.id
+                  const isLoserFlash =
+                    guestDelta?.loser.movieId === movie.id
+                  return (
+                    <button
+                      key={movie.id}
+                      type="button"
+                      disabled={guestMatchLoading}
+                      onClick={() => handleGuestPick(movie, opponent)}
+                      className={`text-left rounded-2xl bg-[#111115]/95 border p-6 sm:p-8 flex flex-col justify-between focus:outline-none disabled:opacity-50 min-h-[260px] transition ${
+                        isWinnerFlash
+                          ? 'border-emerald-300/70 shadow-[0_0_40px_-10px_rgba(110,231,183,0.5)]'
+                          : isLoserFlash
+                          ? 'border-rose-400/60 opacity-70'
+                          : 'border-white/[0.1] hover:border-white/40'
+                      }`}
+                    >
+                      <div>
+                        {movie.poster_path && (
+                          <img
+                            src={`https://image.tmdb.org/t/p/w500${movie.poster_path}`}
+                            alt=""
+                            className="w-full aspect-[2/3] object-cover rounded-lg mb-4 border border-white/[0.06]"
+                            loading="lazy"
+                          />
+                        )}
+                        <div className="text-xs text-[#7E7970] mb-3">
+                          {movie.release_year ?? '—'}
+                        </div>
+
+                        <h3 className="font-serif-display text-3xl sm:text-4xl text-[#F3F1EC] leading-tight">
+                          {movie.title}
+                        </h3>
+
+                        {Array.isArray(movie.genres) && movie.genres.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mt-3">
+                            {movie.genres.map((g) => (
+                              <span
+                                key={g}
+                                className="text-[10px] px-2 py-0.5 rounded bg-white/[0.05] text-[#A6A198]"
+                              >
+                                {g}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <p className="text-sm text-[#9A958C] mt-3 line-clamp-4 leading-relaxed">
+                          {movie.overview}
+                        </p>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="mt-10 rounded-2xl bg-[#111115]/90 border border-white/[0.08] p-10 text-center text-sm text-[#9A958C]">
+                Couldn&rsquo;t load a pair. Make sure the backend is running.
+              </div>
+            )}
+
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                disabled={guestMatchLoading}
+                onClick={fetchGuestMatchup}
+                className="px-4 py-2 rounded-full text-xs border border-white/12 text-[#9A958C] hover:text-[#F3F1EC] hover:border-white/30 transition"
+              >
+                Skip
+              </button>
+            </div>
+
+            {/* Guest leaderboard */}
+            {guestState.matches.length > 0 && (
+              <div className="mt-12 pt-8 border-t border-white/[0.08]">
+                <h3 className="font-fairytale-display text-2xl sm:text-3xl text-[#F3F1EC] tracking-[0.18em]">
+                  YOUR FAVOURITES
+                </h3>
+                <div className="mt-5 space-y-2">
+                  {guestLeaderboard(guestState).slice(0, 10).map((row, idx) => (
+                    <div
+                      key={row.id}
+                      className="rounded-lg bg-[#111115]/80 border border-white/[0.07] px-4 py-3 flex items-center gap-3"
+                    >
+                      <span className="text-sm text-[#7E7970] w-6 shrink-0">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <span className="font-serif-display text-lg text-[#F3F1EC] truncate flex-1">
+                        {row.title}
+                      </span>
+                      <span className="text-[11px] text-[#7E7970] shrink-0">
+                        {row.wins}W – {row.losses}L
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearGuestState()
+                      setGuestState(loadGuestState())
+                      setGuestDelta(null)
+                    }}
+                    className="px-3.5 py-1.5 rounded-full text-xs border border-white/12 text-[#9A958C] hover:text-rose-300 hover:border-rose-400/40 transition"
+                  >
+                    Clear my list
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError('')
+                      setMigratePrompt(true)
+                      setView('signup')
+                    }}
+                    className="px-5 py-2 rounded-full text-sm bg-[#F3F1EC] text-[#08080A] font-medium hover:bg-white transition"
+                  >
+                    Save my list — create account
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -481,6 +708,23 @@ export default function App() {
                   {view === 'signup' ? 'Create account' : 'Sign in'}
                 </h2>
               </div>
+
+              {view === 'signup' && guestState.matches.length > 0 && (
+                <div className="mt-5 p-3 rounded-lg bg-[#F3F1EC]/[0.04] border border-white/10 text-xs text-[#B8B3AA] flex items-start gap-3">
+                  <input
+                    id="migrate-guest"
+                    type="checkbox"
+                    checked={migratePrompt}
+                    onChange={(e) => setMigratePrompt(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <label htmlFor="migrate-guest" className="leading-relaxed cursor-pointer">
+                    Import my {guestState.matches.length} pick
+                    {guestState.matches.length === 1 ? '' : 's'} into my new
+                    account. Unchecking this will discard my guest list.
+                  </label>
+                </div>
+              )}
 
               {error && (
                 <div className="mt-5 p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-200 text-xs leading-relaxed">

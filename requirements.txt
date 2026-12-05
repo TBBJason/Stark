@@ -10,3 +10,6 @@ tmdbsimple
 PyJWT
 pwdlib[argon2]
 email-validator
+pgvector
+google-genai
+numpy

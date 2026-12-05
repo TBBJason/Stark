@@ -1,5 +1,10 @@
 """
-TMDB ingestion and one-time poster backfill CLI script.
+Vercel entry point AND TMDB ingestion CLI.
+
+- Vercel routes `/api/*` to `api:app` per `vercel.json`, so the FastAPI
+  instance must be importable as `api.app`. We re-export it from
+  `app.main` here.
+- The same module still works as a CLI for one-time data tasks:
 
 Usage:
     # Populate `poster_path` for existing movies in Neon where poster_path IS NULL:
@@ -21,6 +26,13 @@ from dotenv import load_dotenv
 from sqlalchemy import func, select
 
 from app.database import SessionLocal
+from app.embeddings import (
+    EMBED_BATCH_SIZE,
+    batches,
+    embed_texts,
+    movie_embedding_text,
+)
+from app.main import app  # noqa: F401 — re-exported for Vercel (`api:app`)
 from app.models import Movie
 from app.repositories.genres import replace_movie_genres, upsert_genres
 from app.repositories.movies import upsert_movies
@@ -189,6 +201,57 @@ def backfill_movie_posters(
     )
 
 
+def backfill_movie_embeddings() -> None:
+    """
+    One-time idempotent backfill populating `movies.embedding` via OpenAI.
+
+    Queries all movies where `embedding IS NULL` and have a poster (we
+    don't recommend art-less rows), batches them to the embeddings API,
+    and commits each batch. Re-runnable: only touches rows still missing
+    embeddings, so it resumes cleanly after an interruption.
+    """
+    from sqlalchemy.orm import selectinload
+
+    with SessionLocal() as session:
+        targets = session.execute(
+            select(Movie)
+            .where(Movie.embedding.is_(None))
+            .where(Movie.poster_path.is_not(None))
+            .options(selectinload(Movie.genres))
+            .order_by(Movie.id.asc())
+        ).scalars().all()
+
+    total = len(targets)
+    if total == 0:
+        print("All movies already have embeddings populated.")
+        return
+
+    print(
+        f"Found {total} movies missing embeddings. "
+        f"Batching {EMBED_BATCH_SIZE} at a time via OpenAI..."
+    )
+
+    updated = 0
+    for batch in batches(list(targets), EMBED_BATCH_SIZE):
+        texts = [movie_embedding_text(m) for m in batch]
+        try:
+            vectors = embed_texts(texts)
+        except Exception as exc:
+            print(f"[ERROR] Embedding batch failed, skipping: {exc}")
+            continue
+
+        with SessionLocal.begin() as session:
+            for movie, vector in zip(batch, vectors):
+                obj = session.get(Movie, movie.id)
+                if obj is not None:
+                    obj.embedding = vector
+                    updated += 1
+
+        print(f"Progress: {updated}/{total}")
+
+    print(f"\nEmbeddings backfill complete. Updated {updated}/{total}.")
+
+
 def run_discovery_import() -> None:
     """Bulk TMDB discovery import across years 1990-2014."""
     raw_genres = fetch_movie_genres()
@@ -244,9 +307,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Populate poster_path from TMDB for movies missing artwork.",
     )
+    parser.add_argument(
+        "--backfill-embeddings",
+        action="store_true",
+        help="Populate movies.embedding via OpenAI (one-time, ~$0.10 at 7k rows).",
+    )
     args = parser.parse_args()
 
     if args.backfill_posters:
         backfill_movie_posters()
+    elif args.backfill_embeddings:
+        backfill_movie_embeddings()
     else:
         run_discovery_import()

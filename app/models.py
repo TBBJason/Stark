@@ -13,6 +13,7 @@ Tables:
 
 from datetime import date, datetime
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     CheckConstraint,
     Date,
@@ -28,6 +29,10 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+# Dimensionality of OpenAI's `text-embedding-3-small` model. Changing this
+# requires a migration AND a full re-embed of the catalogue — see ADR-006.
+EMBEDDING_DIM = 1536
 
 
 class Base(DeclarativeBase):
@@ -84,6 +89,13 @@ class Movie(Base):
     release_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     overview: Mapped[str | None] = mapped_column(Text, nullable=True)
     poster_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Semantic embedding over `title + overview + genre names`.
+    # Populated by `python api.py --backfill-embeddings`; nullable so the
+    # catalogue stays queryable before the backfill runs. See ADR-006.
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(EMBEDDING_DIM),
+        nullable=True,
+    )
 
     # Read-only relationship for single-query eager loading via selectinload(Movie.genres)
     genres: Mapped[list["Genre"]] = relationship(
