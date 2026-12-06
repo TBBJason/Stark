@@ -40,12 +40,22 @@ from normalize_data import normalize_genres, normalize_movies
 
 load_dotenv()
 
-TMDB_API_KEY = os.getenv("TMDB_API_KEY")
-if not TMDB_API_KEY:
-    raise ValueError("TMDB_API_KEY not found in environment variables.")
-
-tmdb.API_KEY = TMDB_API_KEY
+# TMDB config is only needed for the CLI ingest paths — Vercel imports
+# this module to grab `app` and never calls the ingest code, so we
+# defer the key check to `_configure_tmdb()` which runs from __main__
+# only. Previously this validation lived at module scope and crashed
+# the serverless function because TMDB_API_KEY isn't (and shouldn't be)
+# set in production.
 tmdb.REQUESTS_TIMEOUT = (3.05, 20)
+
+
+def _configure_tmdb() -> None:
+    """Load TMDB_API_KEY into the shared tmdb client. Call before any
+    CLI path that hits the TMDB API."""
+    api_key = os.getenv("TMDB_API_KEY")
+    if not api_key:
+        raise ValueError("TMDB_API_KEY not found in environment variables.")
+    tmdb.API_KEY = api_key
 
 
 def fetch_movie_page(year: int, page: int = 1) -> dict[str, Any]:
@@ -313,6 +323,11 @@ if __name__ == "__main__":
         help="Populate movies.embedding via OpenAI (one-time, ~$0.10 at 7k rows).",
     )
     args = parser.parse_args()
+
+    # Only needed for paths that call TMDB. Embedding backfill uses
+    # Gemini, not TMDB, but configuring here is harmless and keeps the
+    # branching simple.
+    _configure_tmdb()
 
     if args.backfill_posters:
         backfill_movie_posters()
