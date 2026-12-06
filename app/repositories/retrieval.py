@@ -79,6 +79,61 @@ def search_by_vector(
     return list(session.execute(stmt).scalars().all())
 
 
+def search_by_query_text(
+    session: Session,
+    *,
+    query: str,
+    limit: int = 20,
+    exclude_ids: set[int] | None = None,
+) -> list[Movie]:
+    """
+    Free-text semantic search. Embeds the query with Gemini's
+    RETRIEVAL_QUERY task type (see ADR-007: asymmetric task types improve
+    recall) and returns nearest-neighbour movies.
+
+    Shared boundary for REST (`/api/search`) and MCP (`search_movies` tool).
+    Both go through this function so a filter added one place is added
+    everywhere — the ADR-006 consistency contract.
+    """
+    # Import here to avoid pulling `google-genai` into import-time cost for
+    # callers that only use the stored-vector functions above.
+    from app.embeddings import embed_query
+
+    vector = embed_query(query)
+    return search_by_vector(
+        session,
+        query_vector=vector,
+        limit=limit,
+        exclude_ids=exclude_ids,
+    )
+
+
+def user_rated_but_unembedded_count(
+    session: Session, *, user_id: int
+) -> int:
+    """
+    How many of this user's rated movies have no embedding yet.
+
+    Used by /api/recommendations to tell "cold start" (user hasn't rated
+    anything) apart from "unlucky start" (user rated movies, none of which
+    are in the embedded subset) so the frontend can show the right
+    message instead of a mysterious empty list.
+    """
+    return session.scalar(
+        select(func.count(UserMovie.id))
+        .join(Movie, Movie.id == UserMovie.movie_id)
+        .where(UserMovie.user_id == user_id)
+        .where(Movie.embedding.is_(None))
+    ) or 0
+
+
+def user_rated_count(session: Session, *, user_id: int) -> int:
+    """Total user_movies rows for `user_id` — distinguishes cold start."""
+    return session.scalar(
+        select(func.count(UserMovie.id)).where(UserMovie.user_id == user_id)
+    ) or 0
+
+
 def taste_vector_for_user(
     session: Session,
     *,

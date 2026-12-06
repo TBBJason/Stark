@@ -13,3 +13,4 @@ email-validator
 pgvector
 google-genai
 numpy
+mcp>=1.0,<2

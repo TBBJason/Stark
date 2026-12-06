@@ -94,10 +94,12 @@ export default function App() {
 
   // Guest ranking state — unauthenticated, localStorage-backed
   const [guestState, setGuestState] = useState(() => loadGuestState())
+  const [guestPool, setGuestPool] = useState([]) // curated 20-movie showcase
   const [guestMatchup, setGuestMatchup] = useState(null)
   const [guestMatchLoading, setGuestMatchLoading] = useState(false)
   const [guestDelta, setGuestDelta] = useState(null) // last pick's rating deltas for the animation
   const [migratePrompt, setMigratePrompt] = useState(false)
+  const [expandedRow, setExpandedRow] = useState(null) // movie id of inline-expanded leaderboard row
 
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -199,26 +201,49 @@ export default function App() {
     }
   }, [])
 
-  const fetchGuestMatchup = useCallback(async () => {
+  // Pick two distinct movies from `pool`, biased against reusing the last
+  // shown pair. Deterministic enough that back-to-back repeats are rare.
+  const pickPairFromPool = useCallback((pool, lastPair) => {
+    if (!pool || pool.length < 2) return null
+    const lastIds = new Set(
+      lastPair ? [lastPair.movie_a.id, lastPair.movie_b.id] : [],
+    )
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const a = pool[Math.floor(Math.random() * pool.length)]
+      const b = pool[Math.floor(Math.random() * pool.length)]
+      if (a.id === b.id) continue
+      if (lastIds.has(a.id) && lastIds.has(b.id)) continue
+      return { movie_a: a, movie_b: b }
+    }
+    // Fallback: ignore the "no repeats" constraint after too many retries.
+    const a = pool[0]
+    const b = pool.find((m) => m.id !== a.id)
+    return b ? { movie_a: a, movie_b: b } : null
+  }, [])
+
+  const loadGuestPool = useCallback(async () => {
     setGuestMatchLoading(true)
     try {
-      const res = await fetch('/api/matchup/random')
+      const res = await fetch('/api/matchup/showcase')
       if (!res.ok) {
+        setGuestPool([])
         setGuestMatchup(null)
         return
       }
-      const data = await res.json()
-      if (data.movie_a && data.movie_b) {
-        setGuestMatchup({ movie_a: data.movie_a, movie_b: data.movie_b })
-      } else {
-        setGuestMatchup(null)
-      }
+      const pool = await res.json()
+      setGuestPool(pool)
+      setGuestMatchup(pickPairFromPool(pool, null))
     } catch {
+      setGuestPool([])
       setGuestMatchup(null)
     } finally {
       setGuestMatchLoading(false)
     }
-  }, [])
+  }, [pickPairFromPool])
+
+  const nextGuestPair = useCallback(() => {
+    setGuestMatchup((prev) => pickPairFromPool(guestPool, prev))
+  }, [guestPool, pickPairFromPool])
 
   const handleGuestPick = useCallback(
     (winner, loser) => {
@@ -226,11 +251,11 @@ export default function App() {
       setGuestState(state)
       saveGuestState(state)
       setGuestDelta(deltas)
-      // Fetch the next pair; a short visual pause keeps the animation visible.
-      fetchGuestMatchup()
+      // Advance to the next pair; a short visual pause keeps the animation visible.
+      nextGuestPair()
       window.setTimeout(() => setGuestDelta(null), 900)
     },
-    [guestState, fetchGuestMatchup],
+    [guestState, nextGuestPair],
   )
 
   const fetchRecommendations = useCallback(async () => {
@@ -512,7 +537,11 @@ export default function App() {
                 onClick={() => {
                   setError('')
                   setGuestDelta(null)
-                  fetchGuestMatchup()
+                  if (guestPool.length === 0) {
+                    loadGuestPool()
+                  } else if (!guestMatchup) {
+                    setGuestMatchup(pickPairFromPool(guestPool, null))
+                  }
                   setView('guest')
                 }}
                 className="w-full sm:w-auto px-7 py-3 rounded-full text-sm font-medium bg-[#F3F1EC] text-[#08080A] hover:bg-white transition"
@@ -575,13 +604,20 @@ export default function App() {
                     guestDelta?.winner.movieId === movie.id
                   const isLoserFlash =
                     guestDelta?.loser.movieId === movie.id
+                  const flashDelta = isWinnerFlash
+                    ? guestDelta.winner.ratingAfter -
+                      guestDelta.winner.ratingBefore
+                    : isLoserFlash
+                    ? guestDelta.loser.ratingAfter -
+                      guestDelta.loser.ratingBefore
+                    : null
                   return (
                     <button
                       key={movie.id}
                       type="button"
                       disabled={guestMatchLoading}
                       onClick={() => handleGuestPick(movie, opponent)}
-                      className={`text-left rounded-2xl bg-[#111115]/95 border p-6 sm:p-8 flex flex-col justify-between focus:outline-none disabled:opacity-50 min-h-[260px] transition ${
+                      className={`relative text-left rounded-2xl bg-[#111115]/95 border p-6 sm:p-8 flex flex-col justify-between focus:outline-none disabled:opacity-50 min-h-[260px] transition ${
                         isWinnerFlash
                           ? 'border-emerald-300/70 shadow-[0_0_40px_-10px_rgba(110,231,183,0.5)]'
                           : isLoserFlash
@@ -589,6 +625,18 @@ export default function App() {
                           : 'border-white/[0.1] hover:border-white/40'
                       }`}
                     >
+                      {flashDelta != null && (
+                        <span
+                          className={`absolute top-4 right-4 font-mono-code text-sm px-2 py-1 rounded-md ${
+                            isWinnerFlash
+                              ? 'bg-emerald-300/15 text-emerald-200'
+                              : 'bg-rose-400/15 text-rose-200'
+                          }`}
+                        >
+                          {flashDelta >= 0 ? '+' : ''}
+                          {flashDelta.toFixed(1)}
+                        </span>
+                      )}
                       <div>
                         {movie.poster_path && (
                           <img
@@ -636,8 +684,8 @@ export default function App() {
             <div className="mt-5 flex justify-end">
               <button
                 type="button"
-                disabled={guestMatchLoading}
-                onClick={fetchGuestMatchup}
+                disabled={guestMatchLoading || guestPool.length < 2}
+                onClick={nextGuestPair}
                 className="px-4 py-2 rounded-full text-xs border border-white/12 text-[#9A958C] hover:text-[#F3F1EC] hover:border-white/30 transition"
               >
                 Skip
@@ -651,22 +699,111 @@ export default function App() {
                   YOUR FAVOURITES
                 </h3>
                 <div className="mt-5 space-y-2">
-                  {guestLeaderboard(guestState).slice(0, 10).map((row, idx) => (
-                    <div
-                      key={row.id}
-                      className="rounded-lg bg-[#111115]/80 border border-white/[0.07] px-4 py-3 flex items-center gap-3"
-                    >
-                      <span className="text-sm text-[#7E7970] w-6 shrink-0">
-                        {String(idx + 1).padStart(2, '0')}
-                      </span>
-                      <span className="font-serif-display text-lg text-[#F3F1EC] truncate flex-1">
-                        {row.title}
-                      </span>
-                      <span className="text-[11px] text-[#7E7970] shrink-0">
-                        {row.wins}W – {row.losses}L
-                      </span>
-                    </div>
-                  ))}
+                  {guestLeaderboard(guestState).slice(0, 10).map((row, idx) => {
+                    const isExpanded = expandedRow === row.id
+                    // Normalise RD to a 0-1 "confidence" where 350 (fresh) = 0
+                    // and ~50 (well-calibrated) = 1. Clamp into [0, 1].
+                    const confidence = Math.max(
+                      0,
+                      Math.min(1, (350 - row.rd) / 300),
+                    )
+                    const isTop = idx === 0
+                    return (
+                      <div
+                        key={row.id}
+                        className={`rounded-lg bg-[#111115]/80 border transition ${
+                          isTop
+                            ? 'border-[#F3F1EC]/40 shadow-[0_0_30px_-12px_rgba(243,241,236,0.3)]'
+                            : 'border-white/[0.07]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedRow(isExpanded ? null : row.id)
+                          }
+                          className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-white/[0.02] rounded-lg transition"
+                        >
+                          <span className="text-sm text-[#7E7970] w-6 shrink-0">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          <span
+                            className={`font-serif-display truncate flex-1 ${
+                              isTop
+                                ? 'text-2xl text-[#F3F1EC]'
+                                : 'text-lg text-[#F3F1EC]'
+                            }`}
+                          >
+                            {row.title}
+                          </span>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <div className="flex flex-col items-end">
+                              <span
+                                className={`font-mono-code ${
+                                  isTop ? 'text-base text-[#F3F1EC]' : 'text-sm text-[#C5C0B7]'
+                                }`}
+                              >
+                                {Math.round(row.rating)}
+                              </span>
+                              <span className="text-[10px] text-[#6E6A63]">
+                                ±{Math.round(row.rd)}
+                              </span>
+                            </div>
+                            <div
+                              className="h-6 w-1 rounded-full bg-white/[0.08] overflow-hidden"
+                              title={`Rating confidence: ${Math.round(confidence * 100)}%`}
+                            >
+                              <div
+                                className="w-full bg-[#F3F1EC]/60 origin-bottom"
+                                style={{
+                                  height: `${Math.round(confidence * 100)}%`,
+                                  marginTop: `${Math.round((1 - confidence) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                            <span className="text-[11px] text-[#7E7970] w-12 text-right">
+                              {row.wins}W–{row.losses}L
+                            </span>
+                          </div>
+                        </button>
+
+                        {isExpanded && (
+                          <div className="px-4 pb-4 pt-1 border-t border-white/[0.06] grid grid-cols-[auto_1fr] gap-4">
+                            {row.poster_path && (
+                              <img
+                                src={`https://image.tmdb.org/t/p/w342${row.poster_path}`}
+                                alt=""
+                                className="w-24 rounded-md border border-white/[0.06]"
+                                loading="lazy"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-xs text-[#7E7970]">
+                                {row.release_year ?? '—'}
+                                {Array.isArray(row.genres) && row.genres.length > 0
+                                  ? ` · ${row.genres.join(', ')}`
+                                  : ''}
+                              </div>
+                              <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 font-mono-code text-[11px] text-[#9A958C]">
+                                <span>
+                                  rating <span className="text-[#F3F1EC]">{row.rating.toFixed(1)}</span>
+                                </span>
+                                <span>
+                                  deviation <span className="text-[#F3F1EC]">±{row.rd.toFixed(1)}</span>
+                                </span>
+                                <span>
+                                  score <span className="text-[#F3F1EC]">{row.score.toFixed(1)}</span>
+                                </span>
+                              </div>
+                              <p className="mt-2 text-xs text-[#9A958C] leading-relaxed line-clamp-4">
+                                {row.overview || ''}
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
 
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-3">

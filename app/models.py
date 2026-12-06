@@ -15,6 +15,7 @@ from datetime import date, datetime
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -60,6 +61,14 @@ class User(Base):
         String(255),
         nullable=False,
     )
+    # Soft-disable flag so an account can be locked without a schema change.
+    # Login and session validation both reject users where this is false.
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        server_default="TRUE",
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         server_default=func.now(),
@@ -67,6 +76,10 @@ class User(Base):
     )
 
     catalogue_entries: Mapped[list["UserMovie"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    sessions: Mapped[list["Session"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
     )
@@ -316,3 +329,41 @@ class GlickoMatch(Base):
     user: Mapped["User"] = relationship()
     movie_a: Mapped["Movie"] = relationship(foreign_keys=[movie_a_id])
     movie_b: Mapped["Movie"] = relationship(foreign_keys=[movie_b_id])
+
+
+class Session(Base):
+    """
+    Server-side session row. The raw token lives only in the user's cookie;
+    this row stores SHA-256(token) so a DB compromise can't be replayed as
+    a valid session (see ADR-008). Lookup is `token_hash -> session -> user`.
+    """
+
+    __tablename__ = "sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_hash: Mapped[str] = mapped_column(
+        String(64),
+        unique=True,
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        server_default=func.now(),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+    )
+    # Explicit logout / admin revoke. Kept distinct from `expires_at` so a
+    # future cleanup job can prune revoked sessions sooner than natural expiry.
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        nullable=True,
+    )
+
+    user: Mapped["User"] = relationship(back_populates="sessions")

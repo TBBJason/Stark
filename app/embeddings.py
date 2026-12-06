@@ -26,6 +26,9 @@ from app.models import EMBEDDING_DIM, Movie
 # ~0.65s so we land comfortably below ~95 rpm and don't burst over.
 MIN_SECONDS_BETWEEN_REQUESTS = 0.65
 MAX_RETRIES_PER_BATCH = 5
+# Hard cap on any single sleep between retries. Prevents a daily-quota 429
+# (which asks to retry in ~24h) from pretending to be a per-minute wait.
+MAX_RETRY_DELAY_SECONDS = 120.0
 
 _LAST_REQUEST_AT = 0.0
 
@@ -40,12 +43,17 @@ def _wait_for_slot() -> None:
 
 
 def _parse_retry_delay_seconds(exc: Exception) -> float:
-    """Pull the server-advised retry delay out of a Gemini 429, if present."""
+    """Pull the server-advised retry delay out of a Gemini 429, if present.
+
+    Capped at MAX_RETRY_DELAY_SECONDS so a daily-quota 429 (which asks for
+    ~24h) fails the batch fast instead of silently hanging the backfill.
+    The backfill is idempotent, so the right behaviour is to bail now and
+    rerun after the quota window resets.
+    """
     message = str(exc)
     match = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s", message)
-    if match:
-        return float(match.group(1)) + 1.0
-    return 15.0
+    raw = float(match.group(1)) + 1.0 if match else 15.0
+    return min(raw, MAX_RETRY_DELAY_SECONDS)
 
 # `gemini-embedding-001` supports Matryoshka Representation Learning:
 # requesting output_dimensionality=1536 returns a truncated-but-valid vector
@@ -58,7 +66,12 @@ EMBED_BATCH_SIZE = 100
 
 
 def _client() -> genai.Client:
-    """Build a fresh client. GEMINI_API_KEY (or GOOGLE_API_KEY) must be set."""
+    """Build a fresh client. GEMINI_API_KEY (or GOOGLE_API_KEY) must be set.
+
+    `timeout` is in MILLISECONDS per the google-genai SDK; without it the
+    underlying httpx client has no deadline and a dropped response hangs
+    forever (observed during the first backfill run).
+    """
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key:
         raise RuntimeError(
@@ -66,7 +79,10 @@ def _client() -> genai.Client:
             "before running the embeddings backfill or any route that "
             "embeds queries."
         )
-    return genai.Client(api_key=api_key)
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=60_000),
+    )
 
 
 def movie_embedding_text(movie: Movie) -> str:

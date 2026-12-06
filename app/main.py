@@ -11,38 +11,45 @@ Guest matchups (M1): the first endpoint, intentionally unauthenticated, so
 a visitor can rank a few random pairs before signing up.
 """
 
-from collections.abc import Generator
 from fastapi import Depends, FastAPI, HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.database import SessionLocal
-from app.models import Movie
-from app.repositories.matchups import fetch_two_random_movies
+from app.auth.dependencies import get_current_user
+from app.auth.routes import router as auth_router
+from app.deps import get_db
+from app.glicko2 import conservative_score
+from app.models import Movie, User, UserMovie
+from app.repositories.matchups import (
+    fetch_showcase_pool,
+    fetch_two_random_movies,
+)
 from app.repositories.retrieval import (
     embedded_movie_count,
     find_similar_to_movie,
+    search_by_query_text,
     search_by_vector,
     taste_vector_for_user,
+    user_rated_count,
 )
-from app.schemas import MatchupOut, MovieOut
+from app.repositories.user_matches import (
+    AppliedMatch,
+    apply_match_result,
+    fetch_user_matchup,
+)
+from app.schemas import (
+    MatchSideResult,
+    MatchSubmitIn,
+    MatchSubmitOut,
+    MatchupOut,
+    MovieOut,
+    RatingSnapshot,
+    RecommendationsOut,
+    SearchOut,
+)
 
 app = FastAPI(title="STARK", version="0.1.0")
-
-
-def get_db() -> Generator[Session, None, None]:
-    """
-    Dependency that yields a SQLAlchemy session for one request.
-
-    FastAPI calls this via `Depends(get_db)`, reads the yielded value, then
-    re-enters the generator after the response is sent so the `finally`
-    block runs. The session is returned to the connection pool, not closed —
-    `SessionLocal` is a sessionmaker, not a raw connection.
-    """
-    session = SessionLocal()
-    try:
-        yield session
-    finally:
-        session.close()
+app.include_router(auth_router)
 
 
 def _movie_to_out(movie: Movie) -> MovieOut:
@@ -85,17 +92,149 @@ def get_random_matchup(db: Session = Depends(get_db)) -> MatchupOut:
     )
 
 
+def _applied_to_response(
+    result: AppliedMatch,
+    *,
+    movie_a_id: int,
+    movie_b_id: int,
+) -> MatchSubmitOut:
+    """Flatten the Glicko-2 snapshots into the shape the frontend wants."""
+    return MatchSubmitOut(
+        movie_a=MatchSideResult(
+            movie_id=movie_a_id,
+            before=RatingSnapshot(
+                rating=result.movie_a_before.rating,
+                rd=result.movie_a_before.rd,
+                volatility=result.movie_a_before.volatility,
+                conservative_score=conservative_score(result.movie_a_before),
+            ),
+            after=RatingSnapshot(
+                rating=result.movie_a_after.rating,
+                rd=result.movie_a_after.rd,
+                volatility=result.movie_a_after.volatility,
+                conservative_score=conservative_score(result.movie_a_after),
+            ),
+        ),
+        movie_b=MatchSideResult(
+            movie_id=movie_b_id,
+            before=RatingSnapshot(
+                rating=result.movie_b_before.rating,
+                rd=result.movie_b_before.rd,
+                volatility=result.movie_b_before.volatility,
+                conservative_score=conservative_score(result.movie_b_before),
+            ),
+            after=RatingSnapshot(
+                rating=result.movie_b_after.rating,
+                rd=result.movie_b_after.rd,
+                volatility=result.movie_b_after.volatility,
+                conservative_score=conservative_score(result.movie_b_after),
+            ),
+        ),
+    )
+
+
+@app.get("/api/matchup", response_model=MatchupOut)
+def get_matchup(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MatchupOut:
+    """
+    Signed-in matchup. Returns two movies for the current user to rank.
+
+    First iteration picks random pairs from the full catalogue; a future
+    strategy can bias by high RD (fast convergence) or taste vector
+    (exploration-exploitation) once there's enough per-user data.
+    """
+    sides = fetch_user_matchup(db, user_id=current_user.id)
+    if sides is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Catalogue has fewer than two eligible movies.",
+        )
+    return MatchupOut(
+        movie_a=_movie_to_out(sides.movie_a),
+        movie_b=_movie_to_out(sides.movie_b),
+    )
+
+
+@app.post("/api/matchup/submit", response_model=MatchSubmitOut)
+def submit_matchup(
+    payload: MatchSubmitIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> MatchSubmitOut:
+    """
+    Record a match result and return the pre/post ratings for both sides.
+
+    All DB work happens in one transaction: creating missing `user_movies`
+    rows at defaults, updating both sides' Glicko-2 state, and appending
+    the immutable `glicko_matches` audit row. A failure anywhere rolls
+    everything back so the user's leaderboard never half-updates.
+    """
+    # Guard against the one case Pydantic's enum doesn't cover.
+    if payload.movie_a_id == payload.movie_b_id:
+        raise HTTPException(
+            status_code=400,
+            detail="movie_a_id and movie_b_id must be distinct.",
+        )
+    # Validate both movies exist before we touch anything. One query, one
+    # 404, no partial writes.
+    found_ids = set(
+        db.execute(
+            select(Movie.id).where(
+                Movie.id.in_([payload.movie_a_id, payload.movie_b_id])
+            )
+        ).scalars().all()
+    )
+    if {payload.movie_a_id, payload.movie_b_id} - found_ids:
+        raise HTTPException(status_code=404, detail="Movie not found.")
+
+    try:
+        result = apply_match_result(
+            db,
+            user_id=current_user.id,
+            movie_a_id=payload.movie_a_id,
+            movie_b_id=payload.movie_b_id,
+            outcome=payload.outcome,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+
+    return _applied_to_response(
+        result,
+        movie_a_id=payload.movie_a_id,
+        movie_b_id=payload.movie_b_id,
+    )
+
+
+@app.get("/api/matchup/showcase", response_model=list[MovieOut])
+def get_showcase_pool(db: Session = Depends(get_db)) -> list[MovieOut]:
+    """
+    Curated pool for the guest "Try it" flow: one popular movie per year
+    for the last 20 full years.
+
+    The frontend fetches this once on entering the guest view and pairs
+    from the pool client-side, so clicks don't round-trip to the backend.
+    """
+    movies = fetch_showcase_pool(db, year_count=20)
+    return [_movie_to_out(m) for m in movies]
+
+
 @app.get("/api/movies/{movie_id}/similar", response_model=list[MovieOut])
 def get_similar_movies(
     movie_id: int,
     limit: int = 20,
     db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
 ) -> list[MovieOut]:
     """
     Nearest-neighbour movies to a seed, by embedding cosine distance.
 
-    Public — used both by "similar to this" cards in the frontend and by
-    the MCP `find_similar` tool (same repository function, per ADR-006).
+    Auth required: semantic search is a signed-in feature. Used by
+    "similar to this" cards in the frontend and by the MCP `find_similar`
+    tool (same repository function, per ADR-006).
     503 if the seed has no embedding yet (backfill hasn't run).
     """
     limit = max(1, min(limit, 50))
@@ -116,38 +255,73 @@ def get_similar_movies(
     return [_movie_to_out(m) for m in neighbours]
 
 
-@app.get("/api/recommendations", response_model=list[MovieOut])
+@app.get("/api/recommendations", response_model=RecommendationsOut)
 def get_recommendations(
-    user_id: int,
     limit: int = 20,
     db: Session = Depends(get_db),
-) -> list[MovieOut]:
+    current_user: User = Depends(get_current_user),
+) -> RecommendationsOut:
     """
     Personalised recommendations from the user's taste vector.
 
-    `user_id` is a query parameter TODO: replace with a `Depends(current_user)`
-    once JWT auth lands (see ADR-006's single-user caveat). Exposed as a
-    query param today so the Recommendations tab, CLI debugging, and future
-    MCP wiring can all hit the same endpoint.
+    Returns a `state` + `movies` object (not a bare list) so the frontend
+    can tell "nothing to show because you haven't rated" apart from
+    "nothing to show because none of your picks are embedded yet". The
+    latter happens often today while the embedding backfill catches up.
     """
     limit = max(1, min(limit, 50))
-    vector, watched = taste_vector_for_user(db, user_id=user_id)
-    if vector is None:
-        # Cold start: nothing to anchor a taste vector on. Return empty;
-        # frontend shows the onboarding prompt directing the user to Rank.
-        if embedded_movie_count(db) == 0:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Embeddings not populated. Run "
-                    "`python api.py --backfill-embeddings` first."
-                ),
-            )
-        return []
-    neighbours = search_by_vector(
-        db,
-        query_vector=vector,
-        limit=limit,
-        exclude_ids=watched,
-    )
-    return [_movie_to_out(m) for m in neighbours]
+    vector, watched = taste_vector_for_user(db, user_id=current_user.id)
+    if vector is not None:
+        neighbours = search_by_vector(
+            db,
+            query_vector=vector,
+            limit=limit,
+            exclude_ids=watched,
+        )
+        return RecommendationsOut(
+            state="ok",
+            movies=[_movie_to_out(m) for m in neighbours],
+        )
+
+    # Empty taste vector: differentiate the three reasons.
+    if embedded_movie_count(db) == 0:
+        return RecommendationsOut(state="empty_catalogue", movies=[])
+    if user_rated_count(db, user_id=current_user.id) == 0:
+        return RecommendationsOut(state="cold_start", movies=[])
+    # User has rated movies but none of them are embedded (yet).
+    return RecommendationsOut(state="awaiting_embeddings", movies=[])
+
+
+@app.get("/api/search", response_model=SearchOut)
+def search_movies(
+    q: str,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> SearchOut:
+    """
+    Free-text semantic search over the catalogue.
+
+    Auth required (semantic features are a signed-in benefit per ADR-008).
+    The query is embedded with Gemini's RETRIEVAL_QUERY task type — see
+    ADR-007 on asymmetric retrieval. Each call costs one Gemini request,
+    so we cap `limit` at 50 and reject empty queries fast.
+    """
+    q = q.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="Query must not be empty.")
+    if len(q) > 500:
+        raise HTTPException(status_code=400, detail="Query too long (max 500 chars).")
+    limit = max(1, min(limit, 50))
+
+    if embedded_movie_count(db) == 0:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Embeddings not populated. Run "
+                "`python api.py --backfill-embeddings` first."
+            ),
+        )
+
+    results = search_by_query_text(db, query=q, limit=limit)
+    return SearchOut(query=q, movies=[_movie_to_out(m) for m in results])
