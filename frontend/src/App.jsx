@@ -64,6 +64,7 @@ export default function App() {
   const [view, setView] = useState('landing') // 'landing' | 'login' | 'signup' | 'dashboard'
   const [dashTab, setDashTab] = useState('catalogue') // 'catalogue' | 'rank' | 'recommendations'
   const [email, setEmail] = useState('')
+  const [userName, setUserName] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [user, setUser] = useState(null)
@@ -83,10 +84,19 @@ export default function App() {
   const [watchFilter, setWatchFilter] = useState('all') // 'all' | 'watched' | 'unwatched'
   const [togglingMovieId, setTogglingMovieId] = useState(null)
 
-  // Rank state
+  // Rank state (signed-in)
   const [matchup, setMatchup] = useState(null)
   const [matchLoading, setMatchLoading] = useState(false)
   const [submittingChoice, setSubmittingChoice] = useState(false)
+  // Delta captured from /api/matchup/submit so the rank UI can flash
+  // winner/loser cards with their rating change — mirrors the guest flow.
+  const [rankDelta, setRankDelta] = useState(null)
+  // Leaderboard (user's catalogue sorted by conservative_score) for the
+  // Favourites panel below the matchup cards.
+  const [leaderboard, setLeaderboard] = useState([])
+  const [leaderboardLoading, setLeaderboardLoading] = useState(false)
+  // 503 reason from /api/matchup — used to show "add films first" prompt.
+  const [rankEmptyReason, setRankEmptyReason] = useState(null)
 
   // Recommendations state
   const [recommendations, setRecommendations] = useState([])
@@ -125,12 +135,8 @@ export default function App() {
       search = '',
       genre = 'all',
       status = 'all',
-      tokenOverride = null,
       isPreview = false,
     } = {}) => {
-      const token = tokenOverride ?? localStorage.getItem('token')
-      const headers = token ? { Authorization: `Bearer ${token}` } : {}
-
       const params = new URLSearchParams({
         page: String(isPreview ? 1 : targetPage),
         page_size: String(isPreview ? 6 : PAGE_SIZE),
@@ -144,7 +150,9 @@ export default function App() {
 
       setCatalogLoading(true)
       try {
-        const res = await fetch(`/api/movies?${params.toString()}`, { headers })
+        const res = await fetch(`/api/movies?${params.toString()}`, {
+          credentials: 'include',
+        })
         if (!res.ok) return
         const data = await res.json()
 
@@ -169,25 +177,19 @@ export default function App() {
     []
   )
 
-  const fetchMatchup = useCallback(async (excludePair = null) => {
-    const token = localStorage.getItem('token')
-    if (!token) return
-
+  const fetchMatchup = useCallback(async () => {
     setMatchLoading(true)
     try {
-      const params = new URLSearchParams()
-      if (excludePair) {
-        params.set('exclude_a', String(excludePair.a))
-        params.set('exclude_b', String(excludePair.b))
-      }
-      const query = params.toString() ? `?${params.toString()}` : ''
-      const res = await fetch(`/api/matchup${query}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
+      const res = await fetch('/api/matchup', { credentials: 'include' })
       if (!res.ok) {
         setMatchup(null)
+        if (res.status === 503) {
+          const body = await res.json().catch(() => ({}))
+          setRankEmptyReason(body?.detail || 'Add films to your catalogue first.')
+        }
         return
       }
+      setRankEmptyReason(null)
       const data = await res.json()
       if (data.movie_a && data.movie_b) {
         setMatchup({ movie_a: data.movie_a, movie_b: data.movie_b })
@@ -258,33 +260,55 @@ export default function App() {
     [guestState, nextGuestPair],
   )
 
-  const fetchRecommendations = useCallback(async () => {
-    const token = localStorage.getItem('token')
-    if (!token) return
+  const fetchLeaderboard = useCallback(async () => {
+    setLeaderboardLoading(true)
+    try {
+      const res = await fetch('/api/leaderboard', { credentials: 'include' })
+      if (!res.ok) return
+      const data = await res.json()
+      setLeaderboard(Array.isArray(data) ? data : [])
+    } catch {
+      // Non-fatal for the rank tab; leave as-is.
+    } finally {
+      setLeaderboardLoading(false)
+    }
+  }, [])
 
+  const fetchRecommendations = useCallback(async () => {
     setRecommendationsLoading(true)
     try {
       const res = await fetch('/api/recommendations', {
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
       })
       if (!res.ok) return
       const data = await res.json()
-      const list = Array.isArray(data) ? data : data.items || []
+      // Backend now returns { state, movies } so the UI can show the
+      // right onboarding message for cold_start / awaiting_embeddings.
+      const list = Array.isArray(data)
+        ? data
+        : Array.isArray(data.movies)
+        ? data.movies
+        : data.items || []
       setRecommendations(list)
     } catch {
-      // Backend not connected yet
+      // Backend not reachable; silent fallback leaves list as-is.
     } finally {
       setRecommendationsLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    const savedToken = localStorage.getItem('token')
-    const savedEmail = localStorage.getItem('user_email')
-    if (savedToken && savedEmail) {
-      setUser({ email: savedEmail })
-      setView('dashboard')
-    }
+    // Restore session from the httpOnly cookie if one is still valid.
+    // 401 (no/expired cookie) just drops through to the landing view.
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && data.id) {
+          setUser(data)
+          setView('dashboard')
+        }
+      })
+      .catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -299,6 +323,7 @@ export default function App() {
       })
     } else if (dashTab === 'rank') {
       fetchMatchup()
+      fetchLeaderboard()
     } else if (dashTab === 'recommendations') {
       fetchRecommendations()
     }
@@ -312,6 +337,7 @@ export default function App() {
     watchFilter,
     fetchMovies,
     fetchMatchup,
+    fetchLeaderboard,
     fetchRecommendations,
   ])
 
@@ -327,40 +353,44 @@ export default function App() {
     setLoading(true)
     const endpoint = view === 'signup' ? '/api/auth/signup' : '/api/auth/login'
 
-    // M4: if the guest opted in, include their match log so the backend can
-    // replay it to seed `user_movies` and `glicko_matches`. The backend will
-    // consume this once the auth endpoint is built.
-    const body = { email, password }
-    if (view === 'signup' && migratePrompt && guestState.matches.length > 0) {
-      body.guest_matches = guestState.matches
-    }
+    // Backend uses an httpOnly session cookie (see ADR-008), so there is
+    // no token to stash in localStorage. `credentials: 'include'` makes
+    // fetch send/accept cookies even when the API is on a different port
+    // in dev (Vite proxies /api/* to :8000; same-origin in prod).
+    const body = view === 'signup'
+      ? { email, user_name: userName, password }
+      : { email, password }
 
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify(body),
       })
       const data = await res.json()
 
       if (!res.ok) {
-        throw new Error(data.detail || 'Authentication failed.')
+        // FastAPI validation errors are arrays; surface the first readable one.
+        const detail = Array.isArray(data.detail)
+          ? data.detail[0]?.msg || 'Authentication failed.'
+          : data.detail || 'Authentication failed.'
+        throw new Error(detail)
       }
 
-      if (data.access_token) {
-        localStorage.setItem('token', data.access_token)
-        localStorage.setItem('user_email', email)
-        setUser({ email })
-        setPage(1)
-        setDashTab('catalogue')
-        setView('dashboard')
-        // Guest state is now either migrated or intentionally discarded.
-        clearGuestState()
-        setGuestState(loadGuestState())
-      } else {
-        setView('login')
-        setError('Account created. Sign in to continue.')
-      }
+      // Success: the cookie is already set on the response. `data` is the
+      // UserOut shape ({id, email, user_name}).
+      setUser(data)
+      setPage(1)
+      setDashTab('catalogue')
+      setView('dashboard')
+      // Clear the signup-only field so toggling back to login doesn't carry it.
+      setUserName('')
+      setConfirmPassword('')
+      // Guest state is now either migrated or intentionally discarded.
+      // (Migration itself is deferred to a future PR — see ADR-008.)
+      clearGuestState()
+      setGuestState(loadGuestState())
     } catch (err) {
       setError(err.message)
     } finally {
@@ -369,12 +399,10 @@ export default function App() {
   }
 
   const handleToggleWatched = async (movie) => {
-    const token = localStorage.getItem('token')
-    if (!token) return
-
     const nextWatched = !movie.is_watched
     setTogglingMovieId(movie.id)
 
+    // Optimistic update so the button state flips immediately.
     setMovies((prev) =>
       prev.map((m) => (m.id === movie.id ? { ...m, is_watched: nextWatched } : m))
     )
@@ -383,13 +411,23 @@ export default function App() {
     try {
       const res = await fetch(`/api/catalogue/${movie.id}`, {
         method: nextWatched ? 'POST' : 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
       })
       if (res.ok) {
         const data = await res.json()
         if (typeof data.watched_count === 'number') {
           setWatchedCount(data.watched_count)
         }
+      } else {
+        // Roll back the optimistic flip on failure so the UI is honest.
+        setMovies((prev) =>
+          prev.map((m) =>
+            m.id === movie.id ? { ...m, is_watched: !nextWatched } : m,
+          ),
+        )
+        setWatchedCount((c) =>
+          nextWatched ? Math.max(0, c - 1) : c + 1,
+        )
       }
     } finally {
       setTogglingMovieId(null)
@@ -397,37 +435,55 @@ export default function App() {
   }
 
   const handleChooseWinner = useCallback(
-    async (winner, loser) => {
-      const token = localStorage.getItem('token')
-      if (!token || submittingChoice) return
+    async (winner) => {
+      if (submittingChoice || !matchup) return
 
       setSubmittingChoice(true)
       try {
-        const res = await fetch('/api/matchup', {
+        // Backend expects {movie_a_id, movie_b_id, outcome} where outcome
+        // is 'a'|'b'|'draw' relative to the matchup's own A/B assignment.
+        const outcome = winner.id === matchup.movie_a.id ? 'a' : 'b'
+        const res = await fetch('/api/matchup/submit', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({
-            winner_id: winner.id,
-            loser_id: loser.id,
+            movie_a_id: matchup.movie_a.id,
+            movie_b_id: matchup.movie_b.id,
+            outcome,
           }),
         })
-
         if (res.ok) {
           const data = await res.json()
-          if (data.next_matchup?.movie_a && data.next_matchup?.movie_b) {
-            setMatchup(data.next_matchup)
-          } else {
-            await fetchMatchup({ a: winner.id, b: loser.id })
-          }
+          // Capture the delta so the cards can flash winner/loser with the
+          // rating change — same shape as guestDelta so the JSX can mirror
+          // the guest layout.
+          const winnerSide = outcome === 'a' ? data.movie_a : data.movie_b
+          const loserSide = outcome === 'a' ? data.movie_b : data.movie_a
+          setRankDelta({
+            winner: {
+              movieId: winnerSide.movie_id,
+              ratingBefore: winnerSide.before.rating,
+              ratingAfter: winnerSide.after.rating,
+            },
+            loser: {
+              movieId: loserSide.movie_id,
+              ratingBefore: loserSide.before.rating,
+              ratingAfter: loserSide.after.rating,
+            },
+          })
+          window.setTimeout(() => setRankDelta(null), 900)
+          // Refresh leaderboard so the ratings flow into the Favourites
+          // panel. Fire-and-forget; no await.
+          fetchLeaderboard()
+          // Fetch next pair.
+          await fetchMatchup()
         }
       } finally {
         setSubmittingChoice(false)
       }
     },
-    [submittingChoice, fetchMatchup]
+    [submittingChoice, matchup, fetchMatchup, fetchLeaderboard],
   )
 
   useEffect(() => {
@@ -447,10 +503,14 @@ export default function App() {
   }, [view, dashTab, matchup, submittingChoice, handleChooseWinner])
 
   const handleLogout = () => {
-    localStorage.removeItem('token')
-    localStorage.removeItem('user_email')
+    // Fire-and-forget: revokes the session row and clears the cookie.
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => {})
     setUser(null)
     setEmail('')
+    setUserName('')
     setPassword('')
     setConfirmPassword('')
     setSearchInput('')
@@ -884,6 +944,26 @@ export default function App() {
                   />
                 </div>
 
+                {view === 'signup' && (
+                  <div>
+                    <label className="block text-xs text-[#9A958C] mb-1.5">
+                      Username
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={30}
+                      pattern="[A-Za-z0-9_-]{3,30}"
+                      title="3–30 characters: letters, digits, _ or -"
+                      autoComplete="username"
+                      value={userName}
+                      onChange={(e) => setUserName(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#08080A] border border-white/12 text-sm text-[#F3F1EC] placeholder-[#57534E] focus:outline-none focus:border-white/40 transition"
+                    />
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs text-[#9A958C] mb-1.5">
                     Password
@@ -1153,72 +1233,346 @@ export default function App() {
                 ) : matchup ? (
                   <div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                      {[
-                        { movie: matchup.movie_a, opponent: matchup.movie_b },
-                        { movie: matchup.movie_b, opponent: matchup.movie_a },
-                      ].map(({ movie, opponent }) => (
-                        <button
-                          key={movie.id}
-                          type="button"
-                          disabled={submittingChoice}
-                          onClick={() => handleChooseWinner(movie, opponent)}
-                          className="text-left rounded-2xl bg-[#111115]/95 border border-white/[0.1] p-6 sm:p-8 flex flex-col justify-between hover:border-white/40 focus:outline-none focus:border-white/50 disabled:opacity-50 min-h-[260px]"
-                        >
-                          <div>
-                            <div className="text-xs text-[#7E7970] mb-3">
-                              {movie.release_year || movie.year || '—'}
-                            </div>
-
-                            <h3 className="font-serif-display text-3xl sm:text-4xl text-[#F3F1EC] leading-tight">
-                              {movie.title}
-                            </h3>
-
-                            {Array.isArray(movie.genres) && movie.genres.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 mt-3">
-                                {movie.genres.map((g) => (
-                                  <span
-                                    key={g}
-                                    className="text-[10px] px-2 py-0.5 rounded bg-white/[0.05] text-[#A6A198]"
-                                  >
-                                    {g}
-                                  </span>
-                                ))}
-                              </div>
+                      {[matchup.movie_a, matchup.movie_b].map((movie) => {
+                        const isWinnerFlash =
+                          rankDelta?.winner.movieId === movie.id
+                        const isLoserFlash =
+                          rankDelta?.loser.movieId === movie.id
+                        const flashDelta = isWinnerFlash
+                          ? rankDelta.winner.ratingAfter -
+                            rankDelta.winner.ratingBefore
+                          : isLoserFlash
+                          ? rankDelta.loser.ratingAfter -
+                            rankDelta.loser.ratingBefore
+                          : null
+                        return (
+                          <button
+                            key={movie.id}
+                            type="button"
+                            disabled={submittingChoice}
+                            onClick={() => handleChooseWinner(movie)}
+                            className={`relative text-left rounded-2xl bg-[#111115]/95 border p-6 sm:p-8 flex flex-col justify-between focus:outline-none disabled:opacity-50 min-h-[260px] transition ${
+                              isWinnerFlash
+                                ? 'border-emerald-300/70 shadow-[0_0_40px_-10px_rgba(110,231,183,0.5)]'
+                                : isLoserFlash
+                                ? 'border-rose-400/60 opacity-70'
+                                : 'border-white/[0.1] hover:border-white/40'
+                            }`}
+                          >
+                            {flashDelta != null && (
+                              <span
+                                className={`absolute top-4 right-4 font-mono-code text-sm px-2 py-1 rounded-md ${
+                                  isWinnerFlash
+                                    ? 'bg-emerald-300/15 text-emerald-200'
+                                    : 'bg-rose-400/15 text-rose-200'
+                                }`}
+                              >
+                                {flashDelta >= 0 ? '+' : ''}
+                                {flashDelta.toFixed(1)}
+                              </span>
                             )}
+                            <div>
+                              {movie.poster_path && (
+                                <img
+                                  src={`https://image.tmdb.org/t/p/w500${movie.poster_path}`}
+                                  alt=""
+                                  className="w-full aspect-[2/3] object-cover rounded-lg mb-4 border border-white/[0.06]"
+                                  loading="lazy"
+                                />
+                              )}
+                              <div className="text-xs text-[#7E7970] mb-3">
+                                {movie.release_year ?? '—'}
+                              </div>
 
-                            <p className="text-sm text-[#9A958C] mt-3 line-clamp-4 leading-relaxed">
-                              {movie.overview || movie.description}
-                            </p>
-                          </div>
-                        </button>
-                      ))}
+                              <h3 className="font-serif-display text-3xl sm:text-4xl text-[#F3F1EC] leading-tight">
+                                {movie.title}
+                              </h3>
+
+                              {Array.isArray(movie.genres) && movie.genres.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 mt-3">
+                                  {movie.genres.map((g) => (
+                                    <span
+                                      key={g}
+                                      className="text-[10px] px-2 py-0.5 rounded bg-white/[0.05] text-[#A6A198]"
+                                    >
+                                      {g}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              <p className="text-sm text-[#9A958C] mt-3 line-clamp-4 leading-relaxed">
+                                {movie.overview}
+                              </p>
+                            </div>
+                          </button>
+                        )
+                      })}
                     </div>
 
-                    <div className="mt-6 flex justify-end">
+                    <div className="mt-5 flex justify-end">
                       <button
                         type="button"
                         disabled={matchLoading || submittingChoice}
-                        onClick={() =>
-                          fetchMatchup({ a: matchup.movie_a.id, b: matchup.movie_b.id })
-                        }
+                        onClick={fetchMatchup}
                         className="px-4 py-2 rounded-full text-xs border border-white/12 text-[#9A958C] hover:text-[#F3F1EC] hover:border-white/30 transition"
                       >
                         Skip
                       </button>
                     </div>
+
+                    {/* Favourites (signed-in leaderboard) */}
+                    {leaderboard.length > 0 && (
+                      <div className="mt-12 pt-8 border-t border-white/[0.08]">
+                        <h3 className="font-fairytale-display text-2xl sm:text-3xl text-[#F3F1EC] tracking-[0.18em]">
+                          YOUR FAVOURITES
+                        </h3>
+                        <div className="mt-5 space-y-2">
+                          {leaderboard.slice(0, 10).map((row, idx) => {
+                            const isExpanded = expandedRow === row.id
+                            const confidence = Math.max(
+                              0,
+                              Math.min(1, (350 - row.rd) / 300),
+                            )
+                            const isTop = idx === 0
+                            return (
+                              <div
+                                key={row.id}
+                                className={`rounded-lg bg-[#111115]/80 border transition ${
+                                  isTop
+                                    ? 'border-[#F3F1EC]/40 shadow-[0_0_30px_-12px_rgba(243,241,236,0.3)]'
+                                    : 'border-white/[0.07]'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedRow(isExpanded ? null : row.id)
+                                  }
+                                  className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-white/[0.02] rounded-lg transition"
+                                >
+                                  <span className="text-sm text-[#7E7970] w-6 shrink-0">
+                                    {String(idx + 1).padStart(2, '0')}
+                                  </span>
+                                  <span
+                                    className={`font-serif-display truncate flex-1 ${
+                                      isTop
+                                        ? 'text-2xl text-[#F3F1EC]'
+                                        : 'text-lg text-[#F3F1EC]'
+                                    }`}
+                                  >
+                                    {row.title}
+                                  </span>
+                                  <div className="flex items-center gap-3 shrink-0">
+                                    <div className="flex flex-col items-end">
+                                      <span
+                                        className={`font-mono-code ${
+                                          isTop ? 'text-base text-[#F3F1EC]' : 'text-sm text-[#C5C0B7]'
+                                        }`}
+                                      >
+                                        {Math.round(row.rating)}
+                                      </span>
+                                      <span className="text-[10px] text-[#6E6A63]">
+                                        ±{Math.round(row.rd)}
+                                      </span>
+                                    </div>
+                                    <div
+                                      className="h-6 w-1 rounded-full bg-white/[0.08] overflow-hidden"
+                                      title={`Rating confidence: ${Math.round(confidence * 100)}%`}
+                                    >
+                                      <div
+                                        className="w-full bg-[#F3F1EC]/60 origin-bottom"
+                                        style={{
+                                          height: `${Math.round(confidence * 100)}%`,
+                                          marginTop: `${Math.round((1 - confidence) * 100)}%`,
+                                        }}
+                                      />
+                                    </div>
+                                    <span className="text-[11px] text-[#7E7970] w-12 text-right">
+                                      {row.wins}W–{row.losses}L
+                                    </span>
+                                  </div>
+                                </button>
+
+                                {isExpanded && (
+                                  <div className="px-4 pb-4 pt-1 border-t border-white/[0.06] grid grid-cols-[auto_1fr] gap-4">
+                                    {row.poster_path && (
+                                      <img
+                                        src={`https://image.tmdb.org/t/p/w342${row.poster_path}`}
+                                        alt=""
+                                        className="w-24 rounded-md border border-white/[0.06]"
+                                        loading="lazy"
+                                      />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="text-xs text-[#7E7970]">
+                                        {row.release_year ?? '—'}
+                                        {Array.isArray(row.genres) && row.genres.length > 0
+                                          ? ` · ${row.genres.join(', ')}`
+                                          : ''}
+                                      </div>
+                                      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 font-mono-code text-[11px] text-[#9A958C]">
+                                        <span>
+                                          rating <span className="text-[#F3F1EC]">{row.rating.toFixed(1)}</span>
+                                        </span>
+                                        <span>
+                                          deviation <span className="text-[#F3F1EC]">±{row.rd.toFixed(1)}</span>
+                                        </span>
+                                        <span>
+                                          score <span className="text-[#F3F1EC]">{row.conservative_score.toFixed(1)}</span>
+                                        </span>
+                                      </div>
+                                      <p className="mt-2 text-xs text-[#9A958C] leading-relaxed line-clamp-4">
+                                        {row.overview || ''}
+                                      </p>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {leaderboardLoading && leaderboard.length === 0 && (
+                      <div className="mt-8 text-center text-xs text-[#7E7970]">
+                        Loading favourites…
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  <div className="rounded-2xl bg-[#111115]/90 border border-white/[0.08] p-10 sm:p-14 text-center max-w-lg mx-auto">
-                    <p className="text-sm text-[#9A958C]">
-                      Add at least two films to your catalogue to start ranking.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setDashTab('catalogue')}
-                      className="mt-6 px-6 py-2.5 rounded-full text-xs bg-[#F3F1EC] text-[#08080A] font-medium hover:bg-white transition"
-                    >
-                      Go to catalogue
-                    </button>
+                  <div>
+                    <div className="rounded-2xl bg-[#111115]/90 border border-white/[0.08] p-10 sm:p-14 text-center max-w-lg mx-auto">
+                      <p className="text-sm text-[#9A958C]">
+                        {rankEmptyReason ||
+                          'Add at least two films to your catalogue to start ranking.'}
+                      </p>
+                      {leaderboard.length < 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setDashTab('catalogue')}
+                          className="mt-6 px-6 py-2.5 rounded-full text-xs bg-[#F3F1EC] text-[#08080A] font-medium hover:bg-white transition"
+                        >
+                          Go to catalogue
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Still show the leaderboard when we're on cooldown
+                        so the user has something to look at while they
+                        wait for pairs to free up. */}
+                    {leaderboard.length > 0 && (
+                      <div className="mt-12 pt-8 border-t border-white/[0.08]">
+                        <h3 className="font-fairytale-display text-2xl sm:text-3xl text-[#F3F1EC] tracking-[0.18em]">
+                          YOUR FAVOURITES
+                        </h3>
+                        <div className="mt-5 space-y-2">
+                          {leaderboard.slice(0, 10).map((row, idx) => {
+                            const isExpanded = expandedRow === row.id
+                            const confidence = Math.max(
+                              0,
+                              Math.min(1, (350 - row.rd) / 300),
+                            )
+                            const isTop = idx === 0
+                            return (
+                              <div
+                                key={row.id}
+                                className={`rounded-lg bg-[#111115]/80 border transition ${
+                                  isTop
+                                    ? 'border-[#F3F1EC]/40 shadow-[0_0_30px_-12px_rgba(243,241,236,0.3)]'
+                                    : 'border-white/[0.07]'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedRow(isExpanded ? null : row.id)
+                                  }
+                                  className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-white/[0.02] rounded-lg transition"
+                                >
+                                  <span className="text-sm text-[#7E7970] w-6 shrink-0">
+                                    {String(idx + 1).padStart(2, '0')}
+                                  </span>
+                                  <span
+                                    className={`font-serif-display truncate flex-1 ${
+                                      isTop
+                                        ? 'text-2xl text-[#F3F1EC]'
+                                        : 'text-lg text-[#F3F1EC]'
+                                    }`}
+                                  >
+                                    {row.title}
+                                  </span>
+                                  <div className="flex items-center gap-3 shrink-0">
+                                    <div className="flex flex-col items-end">
+                                      <span
+                                        className={`font-mono-code ${
+                                          isTop ? 'text-base text-[#F3F1EC]' : 'text-sm text-[#C5C0B7]'
+                                        }`}
+                                      >
+                                        {Math.round(row.rating)}
+                                      </span>
+                                      <span className="text-[10px] text-[#6E6A63]">
+                                        ±{Math.round(row.rd)}
+                                      </span>
+                                    </div>
+                                    <div
+                                      className="h-6 w-1 rounded-full bg-white/[0.08] overflow-hidden"
+                                      title={`Rating confidence: ${Math.round(confidence * 100)}%`}
+                                    >
+                                      <div
+                                        className="w-full bg-[#F3F1EC]/60 origin-bottom"
+                                        style={{
+                                          height: `${Math.round(confidence * 100)}%`,
+                                          marginTop: `${Math.round((1 - confidence) * 100)}%`,
+                                        }}
+                                      />
+                                    </div>
+                                    <span className="text-[11px] text-[#7E7970] w-12 text-right">
+                                      {row.wins}W–{row.losses}L
+                                    </span>
+                                  </div>
+                                </button>
+
+                                {isExpanded && (
+                                  <div className="px-4 pb-4 pt-1 border-t border-white/[0.06] grid grid-cols-[auto_1fr] gap-4">
+                                    {row.poster_path && (
+                                      <img
+                                        src={`https://image.tmdb.org/t/p/w342${row.poster_path}`}
+                                        alt=""
+                                        className="w-24 rounded-md border border-white/[0.06]"
+                                        loading="lazy"
+                                      />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="text-xs text-[#7E7970]">
+                                        {row.release_year ?? '—'}
+                                        {Array.isArray(row.genres) && row.genres.length > 0
+                                          ? ` · ${row.genres.join(', ')}`
+                                          : ''}
+                                      </div>
+                                      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 font-mono-code text-[11px] text-[#9A958C]">
+                                        <span>
+                                          rating <span className="text-[#F3F1EC]">{row.rating.toFixed(1)}</span>
+                                        </span>
+                                        <span>
+                                          deviation <span className="text-[#F3F1EC]">±{row.rd.toFixed(1)}</span>
+                                        </span>
+                                        <span>
+                                          score <span className="text-[#F3F1EC]">{row.conservative_score.toFixed(1)}</span>
+                                        </span>
+                                      </div>
+                                      <p className="mt-2 text-xs text-[#9A958C] leading-relaxed line-clamp-4">
+                                        {row.overview || ''}
+                                      </p>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

@@ -103,3 +103,74 @@ class SearchOut(BaseModel):
 
     query: str
     movies: list[MovieOut]
+
+
+class CatalogueMovieOut(BaseModel):
+    """
+    One row of the catalogue list.
+
+    Extends MovieOut with `is_watched` so the frontend can paint the
+    "Watched / Add to catalogue" button without a second lookup per row.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    release_year: int | None
+    overview: str | None
+    poster_path: str | None
+    genres: list[str]
+    is_watched: bool
+
+
+class CataloguePageOut(BaseModel):
+    """Response for GET /api/movies."""
+
+    items: list[CatalogueMovieOut]
+    total: int
+    total_pages: int
+    watched_count: int
+
+
+class GenreOut(BaseModel):
+    """One row of GET /api/genres."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+
+
+class CatalogueToggleOut(BaseModel):
+    """Response for POST/DELETE /api/catalogue/{movie_id}."""
+
+    movie_id: int
+    is_watched: bool
+    watched_count: int
+
+
+class LeaderboardRowOut(BaseModel):
+    """
+    One row of the user's leaderboard. Mirrors the shape the guest flow
+    builds client-side so the signed-in UI can reuse the same component.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    release_year: int | None
+    overview: str | None
+    poster_path: str | None
+    genres: list[str]
+
+    rating: float
+    rd: float
+    volatility: float
+    conservative_score: float
+
+    matches_played: int
+    wins: int
+    losses: int
+    draws: int

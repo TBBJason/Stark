@@ -32,12 +32,26 @@ from app.repositories.retrieval import (
     taste_vector_for_user,
     user_rated_count,
 )
+from app.repositories.catalogue import (
+    add_to_catalogue,
+    fetch_catalogue_page,
+    list_genres,
+    movie_exists,
+    remove_from_catalogue,
+)
 from app.repositories.user_matches import (
     AppliedMatch,
+    NoEligiblePair,
     apply_match_result,
+    fetch_leaderboard,
     fetch_user_matchup,
 )
 from app.schemas import (
+    CatalogueMovieOut,
+    CataloguePageOut,
+    CatalogueToggleOut,
+    GenreOut,
+    LeaderboardRowOut,
     MatchSideResult,
     MatchSubmitIn,
     MatchSubmitOut,
@@ -69,6 +83,125 @@ def _movie_to_out(movie: Movie) -> MovieOut:
         overview=movie.overview,
         poster_path=movie.poster_path,
         genres=[g.name for g in movie.genres],
+    )
+
+
+@app.get("/api/genres", response_model=list[GenreOut])
+def get_genres(db: Session = Depends(get_db)) -> list[GenreOut]:
+    """
+    List all TMDB genres, alphabetical. Public: the taxonomy isn't
+    user-specific and the frontend hits this before login to populate
+    its filter UI.
+    """
+    return [GenreOut.model_validate(g) for g in list_genres(db)]
+
+
+@app.get("/api/movies", response_model=CataloguePageOut)
+def get_movies(
+    page: int = 1,
+    page_size: int = 20,
+    q: str | None = None,
+    genre: int | None = None,
+    status: str = "all",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> CataloguePageOut:
+    """
+    Paginated catalogue list from the signed-in user's perspective.
+
+    Query params match what `fetchMovies` in App.jsx already sends:
+    `page`, `page_size`, `q` (title substring), `genre` (STARK genre id),
+    `status` ("all" | "watched" | "unwatched").
+    """
+    try:
+        result = fetch_catalogue_page(
+            db,
+            user_id=current_user.id,
+            page=page,
+            page_size=page_size,
+            query=q,
+            genre_id=genre,
+            status=status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return CataloguePageOut(
+        items=[
+            CatalogueMovieOut(
+                id=movie.id,
+                title=movie.title,
+                release_year=(
+                    movie.release_date.year if movie.release_date else None
+                ),
+                overview=movie.overview,
+                poster_path=movie.poster_path,
+                genres=[g.name for g in movie.genres],
+                is_watched=is_watched,
+            )
+            for movie, is_watched in result.items
+        ],
+        total=result.total,
+        total_pages=result.total_pages,
+        watched_count=result.watched_count,
+    )
+
+
+@app.post(
+    "/api/catalogue/{movie_id}",
+    response_model=CatalogueToggleOut,
+)
+def add_movie_to_catalogue(
+    movie_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> CatalogueToggleOut:
+    """
+    Add a movie to the signed-in user's catalogue. Idempotent — a
+    repeat POST returns 200 with the current state.
+
+    404 if the movie_id doesn't exist. Validation happens before any
+    write so a bogus id can't leave half-state behind.
+    """
+    if not movie_exists(db, movie_id=movie_id):
+        raise HTTPException(status_code=404, detail="Movie not found.")
+
+    _created, watched_count = add_to_catalogue(
+        db, user_id=current_user.id, movie_id=movie_id
+    )
+    db.commit()
+    return CatalogueToggleOut(
+        movie_id=movie_id,
+        is_watched=True,
+        watched_count=watched_count,
+    )
+
+
+@app.delete(
+    "/api/catalogue/{movie_id}",
+    response_model=CatalogueToggleOut,
+)
+def remove_movie_from_catalogue(
+    movie_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> CatalogueToggleOut:
+    """
+    Remove a movie from the catalogue. Idempotent — removing something
+    that wasn't there still returns 200 with the current state.
+
+    Note: the audit rows in `glicko_matches` for prior picks on this
+    movie are NOT deleted. If the user re-adds later, rating state starts
+    fresh but the history remains. See catalogue repo docstring.
+    """
+    _deleted, watched_count = remove_from_catalogue(
+        db, user_id=current_user.id, movie_id=movie_id
+    )
+    db.commit()
+    return CatalogueToggleOut(
+        movie_id=movie_id,
+        is_watched=False,
+        watched_count=watched_count,
     )
 
 
@@ -139,22 +272,72 @@ def get_matchup(
     current_user: User = Depends(get_current_user),
 ) -> MatchupOut:
     """
-    Signed-in matchup. Returns two movies for the current user to rank.
+    Signed-in matchup. Returns two movies from the user's catalogue
+    (their `user_movies` rows) to rank.
 
-    First iteration picks random pairs from the full catalogue; a future
-    strategy can bias by high RD (fast convergence) or taste vector
-    (exploration-exploitation) once there's enough per-user data.
+    503 with a specific detail when fewer than two eligible catalogue
+    entries exist — the frontend surfaces this as "add some films first"
+    and routes the user to the Catalogue tab.
     """
-    sides = fetch_user_matchup(db, user_id=current_user.id)
+    try:
+        sides = fetch_user_matchup(db, user_id=current_user.id)
+    except NoEligiblePair:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No more comparisons for now — pairs reset 72 hours after "
+                "you rate them. View your leaderboard below."
+            ),
+        )
     if sides is None:
         raise HTTPException(
             status_code=503,
-            detail="Catalogue has fewer than two eligible movies.",
+            detail=(
+                "Add at least two films to your catalogue before ranking."
+            ),
         )
     return MatchupOut(
         movie_a=_movie_to_out(sides.movie_a),
         movie_b=_movie_to_out(sides.movie_b),
     )
+
+
+@app.get("/api/leaderboard", response_model=list[LeaderboardRowOut])
+def get_leaderboard(
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[LeaderboardRowOut]:
+    """
+    The signed-in user's catalogue ordered by Glicko-2 conservative
+    score (r - 2·RD). Returns the Rank tab's "Favourites" table.
+
+    Rows include per-user rating state (rating, RD, volatility, counts)
+    on top of the standard MovieOut fields. `limit` is clamped to 1-200.
+    """
+    limit = max(1, min(limit, 200))
+    rows = fetch_leaderboard(db, user_id=current_user.id, limit=limit)
+    return [
+        LeaderboardRowOut(
+            id=movie.id,
+            title=movie.title,
+            release_year=(
+                movie.release_date.year if movie.release_date else None
+            ),
+            overview=movie.overview,
+            poster_path=movie.poster_path,
+            genres=[g.name for g in movie.genres],
+            rating=um.rating,
+            rd=um.rating_deviation,
+            volatility=um.volatility,
+            conservative_score=um.conservative_score,
+            matches_played=um.matches_played,
+            wins=um.wins,
+            losses=um.losses,
+            draws=um.draws,
+        )
+        for movie, um in rows
+    ]
 
 
 @app.post("/api/matchup/submit", response_model=MatchSubmitOut)

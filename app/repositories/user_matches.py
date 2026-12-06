@@ -15,13 +15,24 @@ route.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+import random
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.glicko2 import Rating, conservative_score, update_pair
 from app.models import GlickoMatch, Movie, UserMovie
+
+
+# Any pair the user has rated within this window won't be offered again.
+# 72 hours is enough for a fresh perspective on the same two titles
+# without starving a small catalogue of pairs entirely.
+MATCHUP_COOLDOWN = timedelta(hours=72)
+
+
+class NoEligiblePair(Exception):
+    """Raised by `fetch_user_matchup` when every catalogue pair is on cooldown."""
 
 
 @dataclass(frozen=True)
@@ -49,31 +60,85 @@ Outcome = str  # Literal['a', 'b', 'draw'] — kept loose for Pydantic validatio
 
 def fetch_user_matchup(session: Session, *, user_id: int) -> MatchSides | None:
     """
-    Pick two distinct movies from the full catalogue for `user_id` to rank.
+    Pick two distinct movies from `user_id`'s catalogue to rank, honouring
+    the pair-level cooldown.
 
-    First pass: random sampling from the full catalogue filtered to
-    movies with posters. This is deliberately NOT biased by existing
-    user_movies yet — early signed-in users have zero entries, and random
-    pairs give the widest exploration signal. A follow-up ADR can swap
-    this for a high-RD-preferring strategy once there's enough data to
-    tune it empirically.
+    A pair is on cooldown if it appears in `glicko_matches` for this user
+    within the last `MATCHUP_COOLDOWN` (72 hours), in either ordering —
+    (a, b) and (b, a) are the same pair. Draws count too; the user has
+    already rendered a verdict and 72h gives real breathing room.
 
-    Returns None if the catalogue has fewer than two eligible movies
-    (should only fire on a fresh dev DB).
+    Returns:
+    - `MatchSides` with two eligible movies if one exists.
+    - `None` if the catalogue has fewer than two eligible entries (the
+      handler surfaces "add films first").
+    - Raises `NoEligiblePair` if the catalogue has 2+ entries but every
+      pair is currently on cooldown (the handler surfaces "come back
+      later"). This is distinct from None so the two UX messages don't
+      have to collapse.
+
+    Algorithm: pull the catalogue and the set of recent pairs in two
+    queries, shuffle locally, return the first non-cooldown pair found.
+    O(n²) worst case where n = catalogue size; fine while a personal
+    catalogue stays in the hundreds. Revisit if n ever reaches
+    thousands.
     """
-    # ORDER BY random() + LIMIT 2 is fine at ~7k rows. If the catalogue
-    # grows past ~1M, switch to TABLESAMPLE.
+    cutoff = datetime.utcnow() - MATCHUP_COOLDOWN
+    recent_pairs = session.execute(
+        select(GlickoMatch.movie_a_id, GlickoMatch.movie_b_id)
+        .where(GlickoMatch.user_id == user_id)
+        .where(GlickoMatch.created_at >= cutoff)
+    ).all()
+    cooldown: set[frozenset[int]] = {frozenset((a, b)) for a, b in recent_pairs}
+
+    catalogue = list(
+        session.execute(
+            select(Movie)
+            .join(UserMovie, UserMovie.movie_id == Movie.id)
+            .where(UserMovie.user_id == user_id)
+            .where(Movie.poster_path.is_not(None))
+            .options(selectinload(Movie.genres))
+        ).scalars().all()
+    )
+    if len(catalogue) < 2:
+        return None
+
+    # Shuffle so the first non-cooldown pair we encounter is random.
+    random.shuffle(catalogue)
+    for i, movie_a in enumerate(catalogue):
+        for movie_b in catalogue[i + 1 :]:
+            if frozenset((movie_a.id, movie_b.id)) not in cooldown:
+                return MatchSides(movie_a=movie_a, movie_b=movie_b)
+
+    # 2+ catalogue entries but every pair is in cooldown.
+    raise NoEligiblePair
+
+
+def fetch_leaderboard(
+    session: Session, *, user_id: int, limit: int = 100
+) -> list[tuple[Movie, UserMovie]]:
+    """
+    The user's catalogue ordered by Glicko-2 conservative score, high to
+    low — their favourites with full per-row rating state.
+
+    Used by `GET /api/leaderboard` to paint the Rank tab's leaderboard
+    and by future UI that wants to show rating / RD / W-L-D together.
+    Returns `(Movie, UserMovie)` pairs so the handler can shape both
+    halves without a second query.
+
+    `limit` is clamped at the handler. Movies are included even without
+    poster_path — missing art is a display concern, not a leaderboard
+    one.
+    """
     stmt = (
-        select(Movie)
-        .where(Movie.poster_path.is_not(None))
-        .order_by(func.random())
-        .limit(2)
+        select(Movie, UserMovie)
+        .join(UserMovie, UserMovie.movie_id == Movie.id)
+        .where(UserMovie.user_id == user_id)
+        .order_by(UserMovie.conservative_score.desc(), Movie.title.asc())
+        .limit(limit)
         .options(selectinload(Movie.genres))
     )
-    movies = list(session.execute(stmt).scalars().all())
-    if len(movies) < 2:
-        return None
-    return MatchSides(movie_a=movies[0], movie_b=movies[1])
+    return [(movie, um) for movie, um in session.execute(stmt).all()]
 
 
 def _get_or_create_user_movie(
