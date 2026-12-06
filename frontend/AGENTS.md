@@ -20,7 +20,7 @@ For all backend (`app/`, `api.py`), database (`migrations/`, SQL, Neon), testing
 
 1. **Explain Before Coding:** Before writing or modifying backend/database code, explain the underlying concept, trade-offs, and *why* the approach fits STARK (e.g., PgBouncer transaction pooling, N+1 query avoidance, composite indexes, transactional integrity, or Glicko-2 math).
 2. **Milestone-Based Execution:** Break work into small, sequential milestones. Complete and verify one milestone before moving to the next.
-3. **Scaffold Over Full Solutions:** Provide clear architectural plans, function signatures, type hints, and heavily commented `# TODO` scaffolds so I write the core business logic, SQLAlchemy queries, and rating math myself. Only provide complete, copy-pasteable implementations if I explicitly ask for them or am stuck after attempting a step.
+3. **Scaffold Over Full Solutions:** Provide clear architectural plans, function signatures, type hints.
 4. **Concept Checkpoints:** Briefly highlight unfamiliar PostgreSQL, SQLAlchemy, Alembic, or FastAPI keywords introduced in a step, and verify my understanding or review my written code before moving on.
 5. **Always Include Verification:** End every milestone with concrete local verification steps (`pytest`, `alembic current`, `python -c ...` checks, or `curl` commands).
 

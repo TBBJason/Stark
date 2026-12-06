@@ -14,6 +14,7 @@ def normalize_movie(movie: dict[str, Any]) -> dict[str, Any]:
                 else None
             ),
             "overview": movie.get("overview") or None,
+            "poster_path": movie.get("poster_path") or None,
         },
         "genre_ids": [
             int(genre_id)

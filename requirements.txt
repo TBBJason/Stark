@@ -1,12 +1,24 @@
 fastapi
 uvicorn[standard]
+# Pin ranges below are tripwires against typosquat packages uploaded to
+# PyPI with versions outside the real project's series. See ADR-010.
+# Real starlette ships in 0.x; a 1.x upload surfaced that imports a fake
+# "httpx2" package. Keep <1 until the real project moves there.
+starlette>=0.40,<1
+# Real httpx is on 0.28.x. A fake "httpx2" exists; never install it.
+httpx<1
 sqlalchemy
 alembic
 psycopg[binary]
 pydantic-settings
-httpx
 python-dotenv
 tmdbsimple
 PyJWT
 pwdlib[argon2]
 email-validator
+pgvector
+google-genai
+numpy
+# Real MCP SDK is Anthropic's `modelcontextprotocol/python-sdk`, 1.x line.
+# A 2.x upload exists that depends on the fake "httpx2".
+mcp>=1.0,<2

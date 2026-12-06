@@ -71,3 +71,208 @@ Copy this template for each new decision:
 
 ---
 
+
+## ADR-004: Guest (Unauthenticated) Ranking Flow
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+- **Area:** API | Frontend | Backend
+- **Concept Tags:** `guest-flow`, `localstorage`, `conversion`, `random-sampling`
+- **Context & Problem:** Signed-out visitors land on `/` and have no way to try the core interaction (pairwise ranking) before committing to an account. We want them to feel the product in <10 seconds without filling a form, and keep their picks if they sign up.
+- **Decision:**
+  - New endpoint `GET /api/matchup/random` (no auth) returns two distinct random movies with `poster_path IS NOT NULL`, using `ORDER BY random() LIMIT 2` on the `movies` table.
+  - All guest state lives in `localStorage` under key `stark:guest:v1` as `{ ratings: {...}, matches: [...] }`. Client runs Glicko-2 (see ADR-005) to mirror signed-in math exactly.
+  - On signup, if the user opts in, the request body carries `guest_matches` (append-only match log). The backend replays the log to seed `user_movies` and `glicko_matches` so the signed-in state is indistinguishable from one earned post-signup. Opting out clears localStorage with no server call.
+- **Alternatives Considered & Why Rejected:**
+  - *Reuse `GET /api/matchup` with no auth:* That endpoint will draw from the user's watched catalogue; semantics differ and overloading it muddies the contract.
+  - *Server-side guest sessions (cookie or anon JWT):* Adds a persistence layer and a GDPR surface for a flow that works fine entirely on the client.
+  - *Migrate live ratings only (not the match log):* Loses pre/post snapshots, so the audit log and future param-tuning replay break.
+- **Trade-offs & Failure Modes:**
+  - `ORDER BY random()` is a seq scan + sort. Fine at 7k rows (<10ms); needs `TABLESAMPLE` or random-offset tricks if the catalogue ever exceeds ~1M rows.
+  - A guest who clears browser storage loses their picks silently. We surface this on the landing page ("nothing is saved to an account").
+  - If a guest ranks before Glicko-2 lands on the backend and then signs up, replaying the match log on the server MUST use identical τ and update formulas or the migrated state will drift from what the user saw as a guest. Backend and client must share a single reference implementation (test fixture: Glickman's 2013 worked example).
+
+---
+
+## ADR-005: Glicko-2 Defaults and Shared Reference Implementation
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+- **Area:** Algorithm | Frontend | Backend
+- **Concept Tags:** `glicko-2`, `tau`, `shared-impl`, `rating-period`
+- **Context & Problem:** Both the guest flow (client) and the signed-in flow (backend, future) must produce identical ratings for the same sequence of matches. We also need an initial choice for τ (the system constant that bounds volatility change per period) before the R analysis pipeline exists to tune it empirically.
+- **Decision:**
+  - τ = 0.5 as the initial system constant (within Glickman's recommended 0.3–1.2 range). Noted as provisional pending `analysis/` work.
+  - Initial state for a new movie: r = 1500, RD = 350, σ = 0.06.
+  - Rating period semantics: each pick is treated as its own period (one match per period). This matches how the user experiences the feedback loop — immediate.
+  - Conservative leaderboard score = r − 2·RD, matching `user_movies.conservative_score` and the `ix_user_movies_user_conservative_score` index.
+  - Canonical reference implementation lives at `frontend/src/glicko2.js`. When the backend implementation is written, it must reproduce Glickman's 2013 worked example (r=1500/RD=200 vs three opponents → r'≈1464.06, RD'≈151.52, σ'≈0.05999) to within 0.01 rating / 0.0001 volatility, same as `frontend/src/glicko2.test.mjs`.
+- **Alternatives Considered & Why Rejected:**
+  - *Batch rating periods (daily / per-session):* Theoretically more stable, but hides the immediate reward of a pick — the thing the UX relies on.
+  - *τ = 0.3 or τ = 1.2:* Chose the midpoint until we have data; endpoints make volatility either sluggish or jumpy without evidence either way.
+  - *One-sided updates (only move the winner):* Cheaper but violates Glicko-2; produces biased ratings on sparse match graphs.
+- **Trade-offs & Failure Modes:**
+  - Per-match rating periods make RD shrink faster than classical Glicko-2 assumes. This matters most for heavily-compared movies; if ratings feel "stuck" after dozens of picks, raise τ or batch periods — don't lower initial RD.
+  - Any divergence between the client and backend implementations will make signup migration produce a different leaderboard than the guest saw. Keep the Glickman fixture test in CI once CI exists.
+  - Changing τ later invalidates historical `glicko_matches` snapshots for replay purposes. A future ADR supersedes this one if we retune.
+
+---
+
+## ADR-006: Retrieval Stack — pgvector + MCP, Dropping LangGraph/DSPy
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+- **Area:** Backend | Algorithm | API | Deployment
+- **Concept Tags:** `pgvector`, `embeddings`, `mcp`, `recommendations`, `retrieval`, `single-user`
+- **Context & Problem:** The Recommendations tab is a stub, and we want two things: (a) an in-app rec list that loads fast and feels personal, and (b) a conversational entry point ("what should I watch tonight if I'm sad and I want something like *Lost in Translation*") that leans on an LLM's mood reasoning rather than schematizing mood ourselves. The original proposal bundled pgvector, an MCP wrapper, LangGraph orchestration, and DSPy prompt-tuning. For STARK's scale (7,267 movies, single-user personal app) most of that stack is architecture theater; the pieces that actually earn their keep are pgvector and MCP.
+- **Decision:**
+  1. **pgvector in Neon.** One embedding per movie over `title + overview + genre names`. Stored as `movies.embedding vector(1536)` (OpenAI `text-embedding-3-small`). HNSW index for sub-100ms nearest-neighbour queries. Alembic migration installs the extension and adds the column.
+  2. **In-app `/api/recommendations` endpoint.** Builds a "taste vector" by averaging the user's top-N embeddings weighted by Glicko conservative score (`r − 2·RD`), does a pgvector nearest-neighbour search against unwatched movies, returns top 20. No LLM in the hot path.
+  3. **MCP server (`stark-mcp`) wrapping the same retrieval functions** as a small set of tools — `get_my_top_movies`, `find_similar`, `search_movies`, `get_recent_picks`. Mood / intent / conversational framing is Claude's job: STARK returns 30–50 candidates; Claude filters and explains.
+  4. **Local stdio deployment** for MCP. Registered in `~/Library/Application Support/Claude/claude_desktop_config.json`, points at the same `DATABASE_URL`. Not deployed to Vercel (MCP is stateful; Vercel serverless is not).
+  5. **Single-user auth.** MCP tools read a hardcoded `STARK_USER_ID` from the server's env. No token exchange, no scoping. This is load-bearing — see failure modes.
+  6. **No LangGraph. No DSPy.** A linear 3-node pipeline is three functions; doesn't need an orchestrator. DSPy on 20–30 queries is few-shot prompting with extra steps; its optimizers want hundreds of labeled examples.
+  7. **Order of operations is fixed:** pgvector migration + batch embed → in-app `/api/recommendations` → MCP wrapping the retrieval functions. MCP tools call the same repository layer as REST; no duplicated query logic.
+- **Alternatives Considered & Why Rejected:**
+  - *LangGraph for Parse-Intent → Retrieve → Rerank:* Linear pipeline, no cycles, no conditional branching. The orchestrator pays off for cyclic tool-use loops or state machines; here it adds a dependency and a mental tax with no functional win.
+  - *DSPy prompt tuning:* MIPRO / BootstrapFewShot optimizers want hundreds of labeled examples. With 20–30 queries you're running few-shot prompting while paying for the framework.
+  - *In-memory cosine matrix instead of pgvector:* 7k × 1536 fits in RAM, but Vercel serverless functions get cold-started and re-load the matrix every time. pgvector pushes that cost to Neon where it's indexed and cached.
+  - *Encode mood as a tag or vector dimension:* Vocabulary bloat, migration churn, and worse than Claude filtering `overview` text per query. Mood changes per user per night; a schema can't.
+  - *Build a chat UI inside STARK:* Reinvents Claude Desktop. The whole point of MCP is that Claude is the conversation layer and STARK is the tool.
+  - *Local `sentence-transformers` embeddings instead of OpenAI:* 90MB model weights pushes the Vercel bundle past the 250MB serverless limit. OpenAI API at ~$0.10 for the full one-time embed is the right trade.
+  - *Encode user ratings into a per-user LoRA / fine-tuned reranker:* Overbuilt at this scale. The taste vector (weighted average of embeddings by Glicko score) captures the same signal without a training step. Revisit if the catalogue grows past ~50k rows.
+- **Trade-offs & Failure Modes:**
+  - **Single-user assumption is load-bearing.** The day a second user exists, every MCP tool is effectively a privilege escalation — any Claude session on this machine can read any user's leaderboard. Multi-user requires per-user tokens, tool scoping, and a rethink of how the MCP server is launched. A future ADR must supersede this one before `users` has more than one row.
+  - **MCP tools and REST endpoints must share a single repository layer.** If they drift (one adds a filter, the other doesn't) Claude will recommend different movies than the Recommendations tab shows for the same user — a confidence-breaking inconsistency that's hard to debug. Keep retrieval logic in `app/repositories/`, not in route handlers or MCP tool functions.
+  - **Embedding staleness.** New movies from `python api.py` won't have embeddings until a backfill runs. Add `--backfill-embeddings` as a sibling to `--backfill-posters` and wire it into the ingest flow.
+  - **pgvector cold-start cost on Neon.** First query after idle suspend wakes the DB *and* loads the HNSW index pages; expect ~500ms on the first call. Acceptable for a tab click; worth caching Claude Desktop's first retrieval of the session.
+  - **"Watch tonight" latency floor.** Claude chains ~2 tool calls per answer. Each call is ~100ms retrieval + ~300ms round-trip. ~800ms is the floor before Claude even starts generating. Keep tool responses small (don't return `overview` text until the tool that needs it) or the context-window and transfer costs compound.
+  - **Embedding model lock-in.** Switching from `text-embedding-3-small` later requires re-embedding the entire catalogue and rebuilding the HNSW index. Cheap at 7k rows (~$0.10, minutes); don't let it grow to 500k before deciding the model is wrong.
+
+---
+
+## ADR-007: Gemini Embeddings (Supersedes OpenAI Choice in ADR-006)
+
+- **Date:** 2026-12-05
+- **Status:** Accepted — supersedes the embedding-model portion of ADR-006
+- **Area:** Backend | Algorithm
+- **Concept Tags:** `gemini`, `embeddings`, `matryoshka`, `asymmetric-retrieval`, `vendor-lock`
+- **Context & Problem:** ADR-006 picked OpenAI `text-embedding-3-small` at 1536-dim. The project already has Gemini Pro access and no OpenAI budget, so switching costs zero and keeps the free tier in play for low-volume personal use. The schema (`vector(1536)` + HNSW index) is the expensive bit to change; the model choice is cheap to swap *as long as we do it before the one-time backfill*.
+- **Decision:**
+  - Use `gemini-embedding-001` via `google-genai` for both catalogue embeddings and runtime query embeddings.
+  - Keep `EMBEDDING_DIM = 1536`. Gemini's Matryoshka Representation Learning (MRL) returns a valid truncated vector at any requested size ≤ 3072, so no migration is needed.
+  - Use **asymmetric task types**: `RETRIEVAL_DOCUMENT` for the catalogue backfill (one vector per movie, stored), `RETRIEVAL_QUERY` for user queries and seed-movie lookups at request time. Google's retrieval models are trained with this split; matching both sides improves nearest-neighbour quality.
+  - Keep `app/embeddings.py` as the single boundary. Rest of the pipeline (`app/repositories/retrieval.py`, `/api/recommendations`, `/api/movies/{id}/similar`, future MCP tools) is model-agnostic.
+- **Alternatives Considered & Why Rejected:**
+  - *Stay on OpenAI `text-embedding-3-small`:* Needs a billing relationship the project doesn't have. Equivalent quality for this use case.
+  - *Switch dim to 768 for cheaper storage/index:* MRL lets us keep 1536 "for free". Dropping to 768 would require re-migrating `movies.embedding` and rebuilding the HNSW index for marginal savings at 7k rows. Revisit if the catalogue ever passes ~500k.
+  - *Use the same task type on both sides:* Simpler mental model, measurably worse recall. Gemini's eval shows ~2–4 point MRR gain from asymmetric typing on retrieval benchmarks.
+  - *Local `sentence-transformers`:* Same 90MB Vercel-bundle problem ADR-006 called out. Still disqualifying.
+- **Trade-offs & Failure Modes:**
+  - **Model lock-in is now load-bearing.** Vectors from different embedding models — even at the same dimensionality — are NOT comparable under cosine distance. If we ever switch models (quality concern, Google price change, outage), we must re-embed the entire catalogue AND rebuild the HNSW index before the first query, or ranking silently breaks. Add an `embedding_model` or `embedding_version` column before any such switch.
+  - **Free-tier rate limits** (~100 req/min, ~1000 req/day) make the one-time backfill a single-day job at batch size 100 (~73 requests). Plenty of headroom. Runtime query embeddings are the ongoing cost; one call per `/api/recommendations` hit and one per MCP `search_movies` call. Still fits free tier for personal use; paid tier removes the cap for pennies/month if usage grows.
+  - **Document-side vs query-side vector asymmetry is a correctness trap.** Embedding a seed MOVIE with `RETRIEVAL_QUERY` would silently degrade neighbours. The helper split in `app/embeddings.py` makes this hard to get wrong: `embed_texts` is document-side, `embed_query` is query-side, nothing else is exposed.
+  - **No cross-vendor fallback.** If Gemini's API is down, both the Recommendations tab and the MCP tools lose their query path. Acceptable at personal-use scale; a future ADR should add a cache or a cross-vendor fallback if STARK ever has users.
+
+---
+
+## ADR-008: Email/Password Auth with Server-Side Sessions
+
+- **Date:** 2026-12-05
+- **Status:** Accepted
+- **Area:** Backend | API | Security
+- **Concept Tags:** `auth`, `sessions`, `cookies`, `argon2`, `csrf`, `enumeration`
+- **Context & Problem:** The project ships with `pwdlib[argon2]`, `PyJWT`, and `email-validator` in `requirements.txt` but no auth implementation. We need signup/login/logout and a way to identify the current user on protected routes. STARK runs on Vercel (serverless) + Neon (Postgres), serves the API and the frontend from the same origin, and already opens a DB session on every request. ADR-004 settled the guest flow; ADR-006 flagged that `/api/recommendations` passes `user_id` as a query parameter, which is a privilege-escalation hazard the moment a second user exists. Finally, the product decision is that semantic search (`/api/recommendations`, `/api/movies/{id}/similar`) is a signed-in feature — guests only get the showcase matchup flow.
+- **Decision:**
+  1. **Server-side sessions, not JWT.** A `sessions` table (id, user_id, token_hash, created_at, expires_at, revoked_at). The cookie carries a random `secrets.token_urlsafe(32)` token (256 bits of entropy); the DB stores only SHA-256 of that token. `token_hash` is UNIQUE, so lookup is one indexed read on every authed request — negligible on top of the DB session we already open.
+  2. **httpOnly SameSite=Lax cookie** named `stark_session`, path `/`, `Secure` in prod (detected via `VERCEL` env var or explicit `STARK_SECURE_COOKIES=1`), 30-day expiry (no sliding). Same-origin deployment plus SameSite=Lax removes the need for a separate CSRF token.
+  3. **Login identity is email.** `user_name` becomes a mutable display handle; email is the stable login identifier. Both are stored lowercased so uniqueness is case-insensitive without a CITEXT column.
+  4. **Argon2id via pwdlib's `PasswordHash.recommended()`.** Password length bounds 8–128 enforced in both the Pydantic schema and `app.auth.passwords` so no write path can bypass them.
+  5. **No enumeration oracle on login.** On "no such user" we still run `verify_password` against a dummy hash so timing matches the "wrong password" path. On signup we return a generic 409 ("email or username already in use") rather than naming the colliding field.
+  6. **`is_active` boolean on `users`** (default TRUE) so an account can be disabled without a schema change. Checked on every session resolve.
+  7. **`get_current_user` / `get_optional_user`** FastAPI dependencies live in `app/auth/dependencies.py` and read the cookie via `fastapi.Cookie`. `get_db` moved from `app/main.py` to `app/deps.py` to break the import cycle (`main → auth.routes → auth.dependencies → main`).
+  8. **Semantic-search endpoints are gated.** `/api/recommendations` now derives the user from the session (no more `user_id` query parameter), and `/api/movies/{id}/similar` requires auth. `/api/matchup/random` and `/api/matchup/showcase` remain public for the ADR-004 guest flow.
+  9. **Deferred to future ADRs:** guest-match migration on signup (needs server-side Glicko-2 first, which doesn't exist yet), email verification, password reset, rate limiting, and the MCP tool auth story (currently single-user via `STARK_USER_ID` env var per ADR-006).
+- **Alternatives Considered & Why Rejected:**
+  - *JWT in `Authorization: Bearer` header + localStorage:* Simpler conceptually but XSS = full session theft, and revocation ("log out everywhere", disable user, password reset) requires either a denylist (reintroduces state) or a `token_version` column (forces a DB read per request — same cost as sessions, but with more cryptographic surface area).
+  - *JWT in an httpOnly cookie:* Solves XSS but not revocation, and inherits PyJWT's algorithm-confusion and clock-skew footguns. The DB cost we were trying to avoid doesn't actually exist on this stack — we already open a session per request.
+  - *Email-or-username login:* Adds a resolver step and requires picking a side on ambiguous input. For a personal app, email-only is strictly simpler. Easy to extend later; hard to simplify.
+  - *Email verification at signup:* Deferred. Requires picking an email provider (Resend, Postmark) and adding an env var + outbound dep. `is_active=False` on new accounts until verified is the eventual path; we chose not to pay the setup cost before the app has real users.
+  - *slowapi / in-memory rate limiting:* Doesn't survive Vercel cold starts; useless.
+  - *Postgres-backed rate limiting (`login_attempts` table):* Correct for this stack but out of scope until signup is actually exposed. Stubbed as a future `attempts_in_last_15m` function.
+- **Trade-offs & Failure Modes:**
+  - **One DB read per authed request** is now baked in. At Neon pool depth 1+2 this is fine; if the catalogue ever becomes read-mostly and we want to short-circuit to a stateless path, we'll need to add JWTs *beside* sessions (opaque token verified once, short-lived JWT reissued for the next N minutes). Don't rip out sessions to do that — they're still the revocation path.
+  - **Token-hash storage assumes SHA-256 is preimage-resistant.** If that ever changes, every active session must be revoked (`UPDATE sessions SET revoked_at = now()`) and users re-logged-in. Not a realistic threat today; worth knowing.
+  - **SameSite=Lax is load-bearing for CSRF defence.** If STARK ever serves the API on a subdomain separate from the frontend (e.g. `api.stark.com` / `app.stark.com`) the cookie needs SameSite=None + explicit CSRF tokens, and `SameSite=Lax` POST protection disappears. Any such split requires a new ADR.
+  - **Email-collision 409 is a weak enumeration signal.** We don't name the colliding field, but the mere fact of a 409 confirms *something* is in use for that email+username pair. For the current personal-app scale this is accepted; moving to open signup should add CAPTCHA or email-verification-before-409 (don't signal collision until the email is proven to belong to the registrant).
+  - **No session rotation on password change (because there is no password change yet).** When password reset lands, the reset endpoint MUST revoke all of that user's sessions, otherwise an attacker who learned the old password keeps their cookie.
+  - **Guest picks are lost at signup.** ADR-004 described the migration path but it requires server-side Glicko-2 that doesn't exist yet. The landing page already warns guests nothing is saved. Implementing migration is a strict superset of implementing server-side Glicko-2 — the ADR for that work will cover both.
+  - **Cookie flag parity on logout.** `delete_cookie` must pass the same `secure` / `samesite` / `path` flags used on set, or browsers silently keep the old cookie. `_set_session_cookie` and `_clear_session_cookie` derive both from `_cookie_is_secure()` for exactly this reason.
+  - **The MCP server does NOT share this auth.** It still reads `STARK_USER_ID` from its process env per ADR-006. The REST layer and MCP must continue to share the repository layer; auth lives at the boundary, not in the repos.
+
+---
+
+## ADR-009: Server-Side Glicko-2 Engine and Matchup Submit Endpoint
+
+- **Date:** 2026-12-06
+- **Status:** Accepted
+- **Area:** Algorithm | Backend | API
+- **Concept Tags:** `glicko-2`, `rating-period`, `transactions`, `upsert-on-default`, `pair-symmetry`
+- **Context & Problem:** ADR-005 pinned the Glicko-2 contract between the guest client (`frontend/src/glicko2.js`) and the eventual server implementation. ADR-008 shipped signup/login but deferred matchup writes because no server-side engine existed. Without this, `user_movies` and `glicko_matches` stay empty forever — `/api/recommendations` can't build a taste vector, MCP has nothing to retrieve, and the signed-in product is a shell. This ADR lands the engine and the write path.
+- **Decision:**
+  1. **Pure-Python Glicko-2 engine at `app/glicko2.py`.** Mirrors `frontend/src/glicko2.js` line-for-line in structure (same scale constant, same Illinois tolerance, same step ordering). `math.pi`, `math.exp`, `math.log`, `math.sqrt` only — no numpy, no scipy. `Rating` is a frozen dataclass; every update returns a new `Rating`.
+  2. **Glickman 2013 fixture is the gate.** `tests/test_glicko2.py` runs the three-opponent example and asserts `r' ≈ 1464.06 (±0.01)`, `RD' ≈ 151.52 (±0.01)`, `σ' ≈ 0.05999 (±0.0001)`. Matches the JS reference test's tolerance. Plus: empty-period inflation, equal-rating draw is a wash, winner-up/loser-down, and swap-sides symmetry (`update_pair(A, B, 1)` vs `update_pair(B, A, 0)` give identical results).
+  3. **`update_pair` updates both sides against each other's PRE-match state.** Not the post-match state. The symmetry test pins this invariant. If a future refactor feeds `new_player` into the opponent's update, the test breaks loudly.
+  4. **Rating period = one match.** Per ADR-005. Every submit is its own period; immediate reward loop.
+  5. **`apply_match_result` is one transaction.** It upserts both `user_movies` rows (creating at the ORM-level defaults if missing), updates both sides' `(rating, rd, volatility, conservative_score, wins/losses/draws, matches_played, updated_at)`, and appends one `glicko_matches` row with full pre/post snapshots. Handler commits on success, rolls back on `ValueError`. Partial writes are impossible.
+  6. **Endpoints.** `GET /api/matchup` (auth) returns a random pair with posters. `POST /api/matchup/submit` (auth) takes `{movie_a_id, movie_b_id, outcome: 'a'|'b'|'draw'}` and returns `{movie_a, movie_b}` each with `{before, after}` snapshots (`rating`, `rd`, `volatility`, `conservative_score`). Shape mirrors the guest flow's `delta` so the client animation code is reusable.
+  7. **Matchup pair selection is random (first pass).** `ORDER BY random() LIMIT 2` over posters-present. Not yet biased by RD or taste vector. See trade-offs.
+  8. **Validation order in the handler:** distinct ids (400) → both movies exist (404, one query) → apply (writes). Pydantic `Literal['a','b','draw']` catches bad outcomes at 422 before the handler runs.
+- **Alternatives Considered & Why Rejected:**
+  - *Depend on an external `glicko2` package:* The maths is ~80 lines of pure Python and the fixture is the actual correctness contract. An external dep adds supply-chain surface for no gain, and any version drift would silently break the client-server parity we need for the future guest-match migration.
+  - *Use numpy for the Illinois iteration:* Overkill for 5–10 scalar operations per iter and would import numpy on every FastAPI cold start just to serve one route. The `math` stdlib is faster here.
+  - *Bias the pair selection toward high RD immediately:* Correct long-term, premature now. With 0 user_movies on day 1, "high RD" is "every movie" — the bias degenerates to random. Build the signal first, tune the sampler when there's data.
+  - *Separate GET /api/matchup/catalogue (user's existing picks) and /api/matchup/explore (new-to-user):* Reasonable eventually, but the random full-catalogue pick does both at once right now with zero branching.
+  - *Return just `AppliedMatch` without `conservative_score` in the response:* The client already recomputes `r - 2·RD` for guest state, but including it here keeps server and client reporting the same number to the user — one less place for a 0.001 rounding drift to surface as a confusing leaderboard reshuffle.
+  - *Store deltas in `glicko_matches` instead of before/after:* Deltas lose the ability to replay from scratch under a different τ. Full snapshots are what ADR-005 mandates for "offline parameter replay".
+- **Trade-offs & Failure Modes:**
+  - **Client/server parity is the one thing that cannot break.** `frontend/src/glicko2.js` and `app/glicko2.py` are both tested against the same Glickman fixture, but they're tested in isolation; if either drifts within tolerance but on opposite sides, a guest's final rating could visibly change at signup migration. If parity ever matters more, add a cross-language fixture file consumed by both tests.
+  - **Random pair selection gives repeats early.** With 7,267 posters-present movies and a user who's rated N of them, P(both already-seen) ≈ (N/7267)². Below ~200 user_movies the chance is <0.1%, but we should swap to a biased sampler before a dedicated user hits the thousands.
+  - **No optimistic locking on `user_movies`.** If a user fires two submits concurrently (double-click), both read pre-match state, both write post-match. Last writer wins and the second match's "before" is stale. Acceptable for a single-user personal app; if MCP ever submits matches on behalf of the user, add a version column and retry on conflict.
+  - **`fetch_user_matchup` accepts `user_id` but doesn't use it yet.** Kept in the signature so adding "avoid showing pairs this user just saw" is a change to the function, not the handler.
+  - **`conservative_score` is written at every submit, not computed in the DB.** Keeps the `ix_user_movies_user_conservative_score` index usable for leaderboard reads. If the formula ever changes (e.g. `r - 1.645·RD` for a 90% bound), every row must be rewritten in a migration — grep for `conservative_score` to find all write sites.
+  - **`datetime.utcnow()` is deprecated in 3.12+** but still works and matches how the rest of the codebase stamps timestamps. When we clean up, swap to `datetime.now(timezone.utc)` everywhere at once, not file by file.
+  - **ValueError on invalid outcome in the repo is defense-in-depth.** The handler validates via Pydantic `Literal` first. If a future caller (MCP, a direct repo test) bypasses the handler, the repo still refuses junk.
+
+---
+
+## ADR-010: Recommendations States, Free-Text Search, and MCP Server Shape
+
+- **Date:** 2026-12-06
+- **Status:** Accepted
+- **Area:** Backend | API | Algorithm
+- **Concept Tags:** `recommendations`, `semantic-search`, `mcp`, `fastmcp`, `single-user`, `supply-chain`
+- **Context & Problem:** ADR-006 laid out the retrieval stack (pgvector + MCP, no LangGraph/DSPy). ADR-008 made semantic search a signed-in feature. ADR-009 landed the matchup write path so `user_movies` rows actually accumulate. What's left for the retrieval half: a free-text `/api/search` endpoint, a `/api/recommendations` response the frontend can act on when it's empty, and the stdio MCP server that wraps both. Today the embedding backfill covers ~12% of the catalogue (900/7267), skewed toward 2023-2026, so "empty result" is a real state users will hit without it being a bug — the API has to say so.
+- **Decision:**
+  1. **`/api/recommendations` returns `{state, movies}`, not a bare list.** `state` is one of `ok` / `cold_start` / `awaiting_embeddings` / `empty_catalogue`. `cold_start` = user has 0 rated movies. `awaiting_embeddings` = user has rated movies but none of those movies are embedded yet (very common today). `empty_catalogue` = the catalogue has zero embeddings (dev-only). This lets the frontend show the right onboarding prompt instead of a mystery blank panel.
+  2. **`/api/search?q=&limit=` (auth).** Embeds the query with Gemini `RETRIEVAL_QUERY` (ADR-007), runs pgvector cosine search, returns `{query, movies}`. Query is trimmed, must be 1-500 chars, `limit` clamped to 1-50. 503 when the catalogue has no embeddings at all.
+  3. **Shared repository function.** `search_by_query_text` in `app/repositories/retrieval.py` is the one place that calls `embed_query` and delegates to `search_by_vector`. REST `/api/search` and MCP `search_movies` both go through it, per ADR-006's consistency contract.
+  4. **MCP server at repo root `mcp_server.py`, stdio transport.** `FastMCP("stark")` with four tools: `get_my_top_movies`, `find_similar`, `search_movies`, `get_recent_picks`. One short DB session per tool via a `_db()` contextmanager; no shared state between calls.
+  5. **MCP responses are compact.** `_compact_movie` returns `{id, title, year, genres}` by default. `include_overview=True` opts into plot text per call. ADR-006 called this out as load-bearing for Claude's context budget; applied here as a parameter not a config.
+  6. **Single-user auth via `STARK_USER_ID` env var.** Read on every tool call via `_require_user_id`, which raises on missing/non-integer values so Claude Desktop surfaces the misconfig at the first tool invocation rather than silently returning empty data. Still load-bearing per ADR-006: the moment there are two users, every tool here is a privilege-escalation surface.
+  7. **Dependency pinning: `mcp>=1.0,<2`.** The 2.x upload on PyPI depends on a package called `httpx2` (not the real `httpx`) and surfaces a deprecation message steering callers to an API surface outside the official SDK. Pinning to 1.x keeps us on `mcp.server.fastmcp.FastMCP`, which is the canonical Anthropic Python SDK. A separate investigation + ADR is needed before adopting any 2.x release.
+- **Alternatives Considered & Why Rejected:**
+  - *Return an empty list on `cold_start` / `awaiting_embeddings`:* Loses the information the frontend needs to show the right CTA. We'd end up re-adding the state via a second request or guessing.
+  - *Accept arbitrary `user_id` on MCP tools:* Convenient for multi-user later, but ships the privilege-escalation hazard today when no token system exists. Add it with the same change that adds tokens.
+  - *Expose a dedicated `get_watched_count` MCP tool:* Can be answered by `get_my_top_movies(limit=1)` + the length of `get_recent_picks`. Fewer tools = fewer surfaces to keep aligned with REST.
+  - *Return `overview` by default from every MCP tool:* Easiest, worst on Claude's token spend — ADR-006 flagged this exactly. Opt-in via `include_overview` is the cheap right default.
+  - *Blindly install `mcp` latest:* Attempted and reversed. The `mcp 2.3.0` release on PyPI brought in `httpx2` as a dependency — a package name with a history of typosquatting on `httpx` — and printed a deprecation message pointing at a docs URL outside `modelcontextprotocol.io`. Rather than follow any "migration guide" surfaced that way, we pinned to the last 1.x. This may be an over-correction if 2.x is legitimate, but the cost of being wrong is "re-run `pip install`" while the cost of trusting a typosquat is a compromised dev machine.
+  - *Build a chat UI inside STARK:* Reinvents Claude Desktop (ADR-006 already called this out).
+- **Trade-offs & Failure Modes:**
+  - **`awaiting_embeddings` is a transient state tied to backfill progress.** Users will see it often while coverage is at 12%. Once the backfill completes (~a week at free-tier limits), it should rarely fire. If users hit it a lot post-backfill, something is wrong with `movie_embedding_text` or the backfill is silently skipping rows — add a diagnostic count to the state.
+  - **Each `/api/search` call costs one Gemini request.** At free-tier RPM limits (~100 req/min) a single curious user hammering search can brown-out the recommendations tab too (they share the same client). A future ADR can add a small LRU on `embed_query` or push that work to the MCP side where latency is Claude's cost, not ours.
+  - **MCP tool output is text until `search_movies` grows a filter.** The REST layer can ignore this; the MCP side relies on Claude to filter and explain. If a tool ever returns 500 rows, Claude pays for it. Default `limit=20`, hard clamp at 50.
+  - **Supply-chain hazard around `mcp 2.x`.** The pin is a tripwire, not a long-term answer. When the Anthropic SDK publishes a 2.x on `github.com/modelcontextprotocol/python-sdk`, verify the GitHub tag matches the PyPI release before unpinning, and check the deps list for anything that looks like a typosquat.
+  - **`claude_desktop_config.json` placement.** The server must be launched with the project's `.venv/bin/python` (so `DATABASE_URL` and `GEMINI_API_KEY` are set via `python-dotenv` pulling from the repo's `.env`) AND `STARK_USER_ID` in the `env` block. Easy to misconfigure to the system Python; the `_require_user_id` check catches the obvious half of this, not the "wrong Python / missing deps" half.
+  - **`find_similar` returning `[]` is ambiguous.** It means either "unknown seed" or "seed has no embedding yet". REST distinguishes via 404 vs 503; MCP doesn't, because MCP errors are noisier for Claude. Acceptable because Claude can always re-query via `get_my_top_movies` to see a working id.
+  - **Multi-user is intentionally deferred, but not blocked by anything structural.** Every repository function already takes `user_id` as a parameter (`fetch_user_matchup`, `apply_match_result`, `taste_vector_for_user`, `fetch_leaderboard`, ...), so scoping is correct by construction. The single-user surface is ~10 lines in `mcp_server.py`: `_require_user_id` reads `STARK_USER_ID` from the process env once. When multi-user is wanted, the migration is: (a) switch stdio transport to HTTP+SSE so requests can carry identity, (b) accept a per-request auth token (session cookie if same-origin with the web app, or a dedicated MCP token), (c) resolve the token to a user and pass that into the existing repo calls. Tool bodies don't change. A future ADR will cover (a) and (b); nothing in the current data model or repo layer needs to move.
