@@ -1,0 +1,32 @@
+# Local dev / build artifacts
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets — Vercel reads env vars from its dashboard, never the repo
+.env
+.env.*
+!.env.example
+
+# Not needed at runtime
+tests/
+analysis/
+migrations/
+alembic.ini
+
+# MCP server runs locally over stdio only; can't run on serverless
+mcp_server.py
+
+# Editor / OS noise
+.DS_Store
+.vscode/
+.idea/
+
+# Frontend build output (Vercel rebuilds)
+frontend/dist/
+frontend/node_modules/
+
+# Backup files
+*.bak
+*.bak-*
