@@ -1,0 +1,6 @@
+# Dev-only dependencies for the offline analysis harness in `analysis/`.
+# Kept OUT of the production `requirements.txt` so these don't ship to
+# Vercel — the analysis directory is listed in .vercelignore.
+#
+# Install:  .venv/bin/pip install -r requirements-analysis.txt
+matplotlib>=3,<4

@@ -276,3 +276,91 @@ Copy this template for each new decision:
   - **`claude_desktop_config.json` placement.** The server must be launched with the project's `.venv/bin/python` (so `DATABASE_URL` and `GEMINI_API_KEY` are set via `python-dotenv` pulling from the repo's `.env`) AND `STARK_USER_ID` in the `env` block. Easy to misconfigure to the system Python; the `_require_user_id` check catches the obvious half of this, not the "wrong Python / missing deps" half.
   - **`find_similar` returning `[]` is ambiguous.** It means either "unknown seed" or "seed has no embedding yet". REST distinguishes via 404 vs 503; MCP doesn't, because MCP errors are noisier for Claude. Acceptable because Claude can always re-query via `get_my_top_movies` to see a working id.
   - **Multi-user is intentionally deferred, but not blocked by anything structural.** Every repository function already takes `user_id` as a parameter (`fetch_user_matchup`, `apply_match_result`, `taste_vector_for_user`, `fetch_leaderboard`, ...), so scoping is correct by construction. The single-user surface is ~10 lines in `mcp_server.py`: `_require_user_id` reads `STARK_USER_ID` from the process env once. When multi-user is wanted, the migration is: (a) switch stdio transport to HTTP+SSE so requests can carry identity, (b) accept a per-request auth token (session cookie if same-origin with the web app, or a dedicated MCP token), (c) resolve the token to a user and pass that into the existing repo calls. Tool bodies don't change. A future ADR will cover (a) and (b); nothing in the current data model or repo layer needs to move.
+
+---
+
+## ADR-011: Offline Analysis Harness — Synthetic Generator + Replay Engine
+
+- **Date:** 2026-12-07
+- **Status:** Accepted
+- **Area:** Algorithm | Analysis
+- **Concept Tags:** `backtesting`, `synthetic-data`, `bradley-terry`, `log-likelihood`, `reproducibility`
+- **Context & Problem:** The project ships Glicko-2 with a provisional τ=0.5 (ADR-005), and the semantic recommender uses pgvector embeddings whose quality has no in-repo evidence. Without an offline harness, we're shipping defensible-by-citation defaults rather than defensible-by-measurement ones. The production `glicko_matches` log is also too small to ground a per-user quality claim (a dozen rows), so a synthetic generator with known ground truth is the correct first step.
+- **Decision:**
+  1. New `analysis/` directory holding the harness, excluded from the Vercel bundle via `.vercelignore` so none of this ships to production.
+  2. `analysis/synthetic.py` — reproducible Bradley-Terry data generator. A single synthetic "user" with `n_items` items each drawn from Normal(0, 1) "true quality", `n_matches` head-to-head picks sampled uniformly, winner drawn from `sigmoid(β · (q_A − q_B))`. β controls preference noise; seed controls reproducibility; later gained an optional `drift_sigma` parameter for non-stationary regimes (see ADR-012).
+  3. `analysis/backtest.py` imports `app.glicko2` DIRECTLY — no reimplementation. Any parity drift between the production and backtested implementation would silently invalidate every number this harness produces (ADR-005 already called this out).
+  4. Metrics: held-out **log-likelihood** (strictly proper, primary), Brier (easier to eyeball), accuracy (noisy, reported for intuition only). Scoring uses pre-match state only — no leakage from test into training.
+  5. Train / test split is **chronological**, not random. Production sees matches in order; a random split would leak "I saw a match involving item X" between train and test.
+  6. Deliverables: Python scripts + a `results.md` written by the entry-point script, plus PNG charts. Notebooks were rejected because `.ipynb` diffs are illegible in review and re-running is harder.
+  7. Dev-only `requirements-analysis.txt` holds matplotlib. Not in prod `requirements.txt`.
+- **Alternatives Considered & Why Rejected:**
+  - *Replay the real `glicko_matches` log immediately.* With ~12 matches across the DB, the signal-to-noise ratio is 0. Any τ we picked would be overfit to twelve data points. The real-data replay still ships as `analysis/tune_tau_stark.py`, but as validation not as the headline result.
+  - *R, per AGENTS.md's original hint.* Would require re-implementing Glicko-2 in R, which guarantees parity drift (ADR-005's load-bearing worry). Python + the production glicko2 module is the only safe path.
+  - *Jupyter notebooks.* Harder to git-diff, harder to re-run under CI. Scripts + `results.md` give the same narrative with better reviewability.
+  - *Accuracy as primary metric.* Not strictly proper; thresholds hide small-but-real changes in predicted probability. Log-likelihood won.
+- **Trade-offs & Failure Modes:**
+  - **Parity trap.** If someone copies the Glicko-2 math into `analysis/` to "clean it up", every number this harness produces becomes untrustworthy. The direct import is a structural tripwire — the test suite would still pass under a copy, but the harness would be measuring a different system.
+  - **Synthetic-first means "friendly test first."** Bradley-Terry IS the asymptotic form Glicko-2 approximates, so this is the best-case scenario for the model under test. The harness will overstate how well Glicko-2 performs on actual humans whose preferences aren't IID logistic. The real-data replay is the sterner test; it's deliberately kept as a separate entry point.
+  - **Headless matplotlib backend** is set explicitly (`matplotlib.use("Agg")`) so this runs under cron or CI without a display. Don't remove that line.
+
+---
+
+## ADR-012: τ Is Approximately Inert Under Per-Match Rating Periods
+
+- **Date:** 2026-12-07
+- **Status:** Accepted — does NOT supersede ADR-005's τ=0.5 choice; it validates it
+- **Area:** Algorithm | Analysis
+- **Concept Tags:** `glicko-2`, `tau`, `null-result`, `rating-period`, `volatility`
+- **Context & Problem:** ADR-005 picked τ=0.5 as provisional pending empirical tuning. ADR-011's harness is the apparatus; this ADR records what the apparatus found when we actually swept τ.
+- **Decision (empirical finding, not a design change):**
+  - Across 20 seeds × 9 τ values ∈ {0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.2, 1.5} × stationary AND drifting (σ ∈ {0, 0.005, 0.01, 0.02, 0.05}) regimes, the difference in held-out log-likelihood between τ=0.3 and τ=1.5 is **< 1e-4 at every density tested**. "Best τ per seed" picks a grid endpoint at random, confirming the grid is below the noise floor.
+  - **Root cause:** τ bounds how fast σ (volatility) can change per rating period. Per ADR-005, STARK uses **per-match** rating periods (every pick is its own period). σ starts at 0.06 and the update rule keeps it near that value because each period sees only one match, so σ barely moves regardless of τ. The downstream RD inflation `φ* = √(φ² + σ²)` is dominated by φ (σ²=0.0036 is negligible against typical φ² values of 0.3–4). So τ gates a lever that doesn't move.
+  - **Implication:** τ=0.5 is retained. Not because it won — because there's nothing to tune. The per-match rating-period architecture, chosen for UX (immediate feedback loop), has the side effect of making τ a free parameter.
+- **Alternatives Considered & Why Rejected:**
+  - *Extend the τ grid below 0.3 or above 1.5 to find a peak.* Peak doesn't exist; the response surface is flat. More grid points produce more flat numbers.
+  - *Add batched rating periods (one period = a session or a day) to make τ bite.* That would produce a tunable number, but we'd be tuning a mode STARK doesn't ship. Defensive line "we tuned it in a mode we don't use" is weaker than honest "the architecture we ship makes it inert."
+  - *Pretend the null result is a lift ("τ=0.5 is optimal, Δ=+0.0001 over worst").* Dishonest. A quant hiring manager will ask for the σ bars.
+- **Trade-offs & Failure Modes:**
+  - **If STARK ever moves to batched rating periods** (e.g. for performance reasons, or if the UX changes), τ becomes a real parameter and this ADR's finding no longer applies. New ADR required, rerun the harness.
+  - **The finding is architecture-conditional**, not universal. Chess ratings, which DO batch, famously care about τ. Don't cite this ADR as "Glicko-2 τ doesn't matter" in general; cite it as "doesn't matter *for the way we ship it*."
+  - **Null results are a feature**, not a failure. The alternative was inventing a lift number, which would collapse under scrutiny. Recording the null and the mechanism turns the exercise into a legible, defensible piece of analysis.
+
+---
+
+## ADR-013: Elo-vs-Glicko-2 Comparison Harness and Finding
+
+- **Date:** 2026-12-07
+- **Status:** Accepted
+- **Area:** Algorithm | Analysis
+- **Concept Tags:** `elo`, `glicko-2`, `baseline`, `uncertainty-modeling`, `density-sweep`
+- **Context & Problem:** ADR-012 showed τ is a dead lever for STARK's architecture — so the Glicko-2 harness had no meaningful axis to sweep. But Glicko-2 vs. Elo is a well-defined question regardless: does the RD/σ machinery actually buy anything on this data, or would vanilla Elo (one parameter, zero-state-per-item) be fine? This is both a scientific question and a resume-shaped one.
+- **Decision:**
+  1. Minimal Elo at `analysis/elo.py`. Standard chess conventions: initial rating 1500 (same as Glicko-2 prior so starting state is identical), rating scale 400, K-factor tunable. Pure functions.
+  2. `score_elo` in `analysis/backtest.py` mirrors `score_tau` so results plot on one axis.
+  3. Harness **gives Elo its fair shot**: sweeps K ∈ {16, 20, 24, 32, 40} per dataset and keeps the best K by log-likelihood. We report "best K Elo" vs. "τ=0.5 Glicko-2" — the comparison is NOT "default Elo vs tuned Glicko-2" (that's a straw baseline).
+  4. Density sweep: {2, 5, 10, 20, 50} matches per item, 30-item catalogue, 15 seeds per density. Each density run once stationary and once with σ=0.02 drift.
+- **Finding:**
+  - **Stationary regime.** Glicko-2 beats best-K Elo in held-out log-likelihood at every density; lift decays with density:
+
+    | density | Glicko-2 LL | Elo LL | lift |
+    |---|---|---|---|
+    | 2 | −0.683 approx. | −0.750 approx. | **+0.0671** |
+    | 5 | | | +0.0499 |
+    | 10 | | | +0.0278 |
+    | 20 | | | +0.0131 |
+    | 50 | | | +0.0034 |
+    (Full numbers in `analysis/out/compare_elo_glicko/results.md`.)
+  - **Drifting regime (σ=0.02).** Similar shape but weaker lift at the extremes. Best-K mode stays at K=40 across all densities — the Elo sweep is "pick the highest K we gave you", suggesting the optimal K is above our grid. Worth revisiting the K grid if this becomes a headline chart.
+  - **Interpretation.** Glicko-2's win is explained entirely by RD modeling at low density (ratings are uncertain; the model's expected-score function correctly reflects that uncertainty). Elo's K is "how much do I trust this match"; Glicko-2's RD is "how much do I trust the current rating." These should be closer to equivalent than they look on paper, which is why the lift is small-but-positive, not large.
+  - **Honest caveat on the drift experiment.** Pre-run hypothesis was that drift would widen Glicko-2's lead because volatility σ is Glicko-2's extra lever. Drift at σ=0.02 moves fast enough that both systems struggle to keep up — the lever exists but moves too slowly to matter at this drift rate. Smaller drift rates would show the hypothesis holds; larger ones swamp both systems. This is a lever-depth problem, not a "Glicko-2 doesn't model drift" problem.
+- **Alternatives Considered & Why Rejected:**
+  - *Compare against "default Elo K=32".* Straw baseline — Elo's hyperparameter has to be tuned per task. Reporting against best-K is the standard protocol and the one a hiring manager will expect.
+  - *Compare against TrueSkill or a Bayesian preference model.* Overkill for the artifact's purpose. Elo is the universally recognised baseline for pairwise rating systems; Glicko-2 beating Elo is a legible claim.
+  - *Report absolute log-likelihood only, not lift.* Lift is the more interpretable quantity. The absolute numbers depend on β (Bradley-Terry temperature); lift is more invariant.
+  - *Sweep match density on a linear axis.* Log-scale density makes the diminishing-returns shape visually obvious; linear hides it.
+- **Trade-offs & Failure Modes:**
+  - **Elo K grid is too narrow.** Best K lands at the top of the grid (40) in every single cell. The real optimum may be higher. Worth extending to 48 / 64 before publishing the chart externally; the direction of the finding (Glicko-2 wins) is robust to this, but the magnitude at high density could shrink.
+  - **Chart story is "Glicko-2 is strictly better".** Honest, but the lift at density=50 (+0.0034) is within 1σ of zero in some seeds. Caption should say "statistically meaningful only at density ≤ 20 in this setup". Don't overclaim.
+  - **Synthetic data assumes Bradley-Terry.** Both Elo and Glicko-2 approximate BT, so the comparison is fair, but neither model is being held accountable for structural misspecification. Real-data replay is the sterner test here too.
+  - **The N_SEEDS=15 setup takes ~15 seconds locally**, so the artifact is cheap to re-run. If densities get extended or the drift grid widens, time grows linearly. Still laptop-scale.
