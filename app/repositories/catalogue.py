@@ -44,6 +44,7 @@ def fetch_catalogue_page(
     query: str | None = None,
     genre_id: int | None = None,
     status: str = "all",
+    semantic_supplement: bool = True,
 ) -> CataloguePage:
     """
     Paginated catalogue list with the user's watched flag.
@@ -131,12 +132,109 @@ def fetch_catalogue_page(
     ).all()
 
     items: list[tuple[Movie, bool]] = [(row[0], bool(row[1])) for row in rows]
+
+    # Hybrid search: on page 1 of a non-empty query, if title matches
+    # don't fill the page, use spare room for semantic neighbours of the
+    # query text. This costs one Gemini embed call per sparse query —
+    # cheap compared to pointless keystroke-embeds — and keeps the "I
+    # typed a mood, surface close movies" behaviour the user asked for.
+    #
+    # Guards:
+    # - page == 1 only: later pages stay title-only for predictable
+    #   pagination semantics (total doesn't inflate; see below).
+    # - query must exist after strip; status must be "all" (watched /
+    #   unwatched filters would get confusing with semantic fillers).
+    # - genre filter is honoured by passing it through as exclude vs
+    #   include? Simpler: skip semantic supplement entirely when a
+    #   genre filter is active. Title ILIKE + genre is usually
+    #   already-narrow and the user's intent is explicit.
+    # - Require at least one embedded movie in the catalogue, else skip.
+    if (
+        semantic_supplement
+        and page == 1
+        and query
+        and query.strip()
+        and status == "all"
+        and genre_id is None
+        and len(items) < page_size
+    ):
+        slots = page_size - len(items)
+        existing_ids = {movie.id for movie, _ in items}
+        semantic_hits = _semantic_supplement(
+            session,
+            user_id=user_id,
+            query=query.strip(),
+            exclude_ids=existing_ids,
+            limit=slots,
+        )
+        items.extend(semantic_hits)
+        # `total` deliberately counts only the title-match universe so
+        # pagination stays consistent. Semantic hits are a page-1-only
+        # fillers.
+
     return CataloguePage(
         items=items,
         total=total,
         total_pages=total_pages,
         watched_count=_watched_count(session, user_id=user_id),
     )
+
+
+def _semantic_supplement(
+    session: Session,
+    *,
+    user_id: int,
+    query: str,
+    exclude_ids: set[int],
+    limit: int,
+) -> list[tuple[Movie, bool]]:
+    """
+    Pull up to `limit` semantic neighbours of `query` that aren't already
+    in `exclude_ids`. Returns `(Movie, is_watched)` pairs so the handler
+    doesn't have to re-query for the user's watched flag.
+
+    Import `embed_query` lazily — the catalogue handler runs on every
+    keystroke-debounced search, and pulling google-genai in at module
+    scope would cost startup for every request, not just the ones that
+    need it.
+    """
+    try:
+        from app.embeddings import embed_query
+        vector = embed_query(query)
+    except Exception:
+        # Gemini unreachable, rate-limited, or key missing — just return
+        # the title matches alone rather than failing the whole page.
+        return []
+
+    # One extra query against user_movies for the is_watched flag; small
+    # by definition (limit is at most page_size).
+    user_has_movie = (
+        select(UserMovie.id)
+        .where(
+            UserMovie.user_id == user_id,
+            UserMovie.movie_id == Movie.id,
+        )
+        .exists()
+    )
+    is_watched_col = case((user_has_movie, True), else_=False).label("is_watched")
+
+    stmt = (
+        select(Movie, is_watched_col)
+        .where(Movie.embedding.is_not(None))
+        .where(Movie.poster_path.is_not(None))
+        .order_by(Movie.embedding.cosine_distance(vector))
+        .limit(limit + len(exclude_ids))  # oversample to survive dedup
+        .options(selectinload(Movie.genres))
+    )
+    rows = session.execute(stmt).all()
+    out: list[tuple[Movie, bool]] = []
+    for movie, is_watched in rows:
+        if movie.id in exclude_ids:
+            continue
+        out.append((movie, bool(is_watched)))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def list_genres(session: Session) -> list[Genre]:
