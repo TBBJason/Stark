@@ -77,10 +77,24 @@ def fetch_movie_pages(
     year: int,
     max_pages: int | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Yield paginated TMDB Discover responses for a given year."""
+    """Yield paginated TMDB Discover responses for a given year.
+
+    Handles TMDB 429s with Retry-After honouring. TMDB caps Discover at
+    page 500; if a year has fewer total pages than `max_pages`, we stop
+    early naturally via the `total_pages` check.
+    """
     page = 1
     while True:
-        response = fetch_movie_page(year=year, page=page)
+        try:
+            response = fetch_movie_page(year=year, page=page)
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 429:
+                retry_after = int(exc.response.headers.get("Retry-After", "5"))
+                print(f"[429] year={year} page={page}: sleeping {retry_after}s")
+                time.sleep(retry_after)
+                continue
+            raise
         yield response
 
         total_pages = int(response["total_pages"])
@@ -88,6 +102,7 @@ def fetch_movie_pages(
             break
         if max_pages is not None and page >= max_pages:
             break
+        page += 1
         page += 1
 
 
@@ -262,8 +277,22 @@ def backfill_movie_embeddings() -> None:
     print(f"\nEmbeddings backfill complete. Updated {updated}/{total}.")
 
 
-def run_discovery_import() -> None:
-    """Bulk TMDB discovery import across years 1990-2014."""
+def run_discovery_import(
+    year_start: int = 1996,
+    year_end_exclusive: int = 2026,
+    max_pages_per_year: int = 50,
+) -> None:
+    """Bulk TMDB discovery import across a year range.
+
+    Defaults target ~30,000 movies: 30 complete years (1996-2025) ×
+    50 pages/year × 20 movies/page. TMDB's popularity ranking means
+    the first 50 pages are the top ~1000 popular English-language
+    movies for each year.
+
+    Idempotent — `upsert_movies` updates existing `tmdb_id` rows
+    rather than duplicating them, so this is safe to re-run after
+    an interruption.
+    """
     raw_genres = fetch_movie_genres()
     normalized_genres = normalize_genres(raw_genres)
 
@@ -274,10 +303,16 @@ def run_discovery_import() -> None:
         )
 
     print(f"{len(normalized_genres)} genres processed")
+    print(
+        f"Ingesting years {year_start}-{year_end_exclusive - 1}, "
+        f"up to {max_pages_per_year} pages (~{max_pages_per_year * 20} movies) each"
+    )
 
     total_processed = 0
-    for year in range(1990, 2015):
-        for response in fetch_movie_pages(year=year, max_pages=10):
+    for year in range(year_start, year_end_exclusive):
+        for response in fetch_movie_pages(
+            year=year, max_pages=max_pages_per_year
+        ):
             raw_movies = response.get("results", [])
             normalized_records = normalize_movies(raw_movies)
 

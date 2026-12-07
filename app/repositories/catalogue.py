@@ -125,7 +125,11 @@ def fetch_catalogue_page(
 
     rows = session.execute(
         stmt
-        .order_by(Movie.id.asc())  # Stable order — same page reload shows same list.
+        # Popularity DESC NULLS LAST so the catalogue leads with the
+        # most popular TMDB titles rather than the oldest-inserted ones.
+        # Fall back to Movie.id for a stable tiebreaker so pagination is
+        # deterministic across page reloads.
+        .order_by(Movie.popularity.desc().nullslast(), Movie.id.asc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .options(selectinload(Movie.genres))

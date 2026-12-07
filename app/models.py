@@ -102,6 +102,10 @@ class Movie(Base):
     release_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     overview: Mapped[str | None] = mapped_column(Text, nullable=True)
     poster_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # TMDB popularity score snapshotted at ingest time. Nullable so
+    # pre-popularity rows don't require a backfill before the catalogue
+    # can render; sort uses NULLS LAST so they land at the end.
+    popularity: Mapped[float | None] = mapped_column(Float, nullable=True)
     # Semantic embedding over `title + overview + genre names`.
     # Populated by `python api.py --backfill-embeddings`; nullable so the
     # catalogue stays queryable before the backfill runs. See ADR-006.

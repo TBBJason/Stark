@@ -35,6 +35,9 @@ def upsert_movies(
                     insert_statement.excluded.poster_path,
                     Movie.poster_path,
                 ),
+                # Overwrite popularity on every upsert — the freshest
+                # TMDB score is always preferable to a stale one.
+                "popularity": insert_statement.excluded.popularity,
             },
         ).returning(
             Movie.tmdb_id,
