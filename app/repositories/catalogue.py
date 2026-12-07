@@ -133,44 +133,14 @@ def fetch_catalogue_page(
 
     items: list[tuple[Movie, bool]] = [(row[0], bool(row[1])) for row in rows]
 
-    # Hybrid search: on page 1 of a non-empty query, if title matches
-    # don't fill the page, use spare room for semantic neighbours of the
-    # query text. This costs one Gemini embed call per sparse query —
-    # cheap compared to pointless keystroke-embeds — and keeps the "I
-    # typed a mood, surface close movies" behaviour the user asked for.
-    #
-    # Guards:
-    # - page == 1 only: later pages stay title-only for predictable
-    #   pagination semantics (total doesn't inflate; see below).
-    # - query must exist after strip; status must be "all" (watched /
-    #   unwatched filters would get confusing with semantic fillers).
-    # - genre filter is honoured by passing it through as exclude vs
-    #   include? Simpler: skip semantic supplement entirely when a
-    #   genre filter is active. Title ILIKE + genre is usually
-    #   already-narrow and the user's intent is explicit.
-    # - Require at least one embedded movie in the catalogue, else skip.
-    if (
-        semantic_supplement
-        and page == 1
-        and query
-        and query.strip()
-        and status == "all"
-        and genre_id is None
-        and len(items) < page_size
-    ):
-        slots = page_size - len(items)
-        existing_ids = {movie.id for movie, _ in items}
-        semantic_hits = _semantic_supplement(
-            session,
-            user_id=user_id,
-            query=query.strip(),
-            exclude_ids=existing_ids,
-            limit=slots,
-        )
-        items.extend(semantic_hits)
-        # `total` deliberately counts only the title-match universe so
-        # pagination stays consistent. Semantic hits are a page-1-only
-        # fillers.
+    # Semantic supplement is disabled while we rework it. The previous
+    # version fired a Gemini embed call on every sparse query, which
+    # hung the UI when the free-tier quota was exhausted (no per-request
+    # timeout fast path, retries compounded to ~60s). Re-enable with a
+    # proper timeout + in-process cache + stricter trigger (only when
+    # title matches are zero). Code for `_semantic_supplement` kept
+    # below for that work.
+    _ = semantic_supplement  # noqa: F841 — kwarg preserved for future revival
 
     return CataloguePage(
         items=items,
