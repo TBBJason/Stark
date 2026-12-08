@@ -2,6 +2,8 @@
 
 Personal cinema archive and pairwise movie ranking web app. Browse a TMDB-sourced catalog, log watched films, and build a personal ranking ladder through 1v1 head-to-head poster comparisons powered by Glicko-2.
 
+**Live:** [stark-red-ten-72.vercel.app](https://stark-red-ten-72.vercel.app/)
+
 ## How It Works
 
 1. **Archive:** Search and filter a catalog of 2,000+ movies by title, genre, or watch status to curate your personal watched list.
